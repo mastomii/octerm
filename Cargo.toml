@@ -1,0 +1,68 @@
+[package]
+name = "octerm"
+version = "0.1.0"
+edition = "2021"
+description = "Octerm: a fast, local-first SSH client. Hosts, terminal, SFTP, keys, snippets and port forwarding, with optional end-to-end encrypted sync through your own Cloudflare account."
+license = "MIT"
+repository = "https://github.com/mastomii/octerm"
+
+[[bin]]
+name = "octerm"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+egui = "0.38.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+vt100 = "0.18.1"
+# Pure-Rust SSH: ED25519/ECDSA/RSA-SHA2 keys and post-quantum key exchange on every platform.
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-sntrup",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "fs"] }
+rand = "0.10"
+png = "0.17"
+chrono = "0.4"
+base64 = "0.22"
+portable-pty = "0.9"
+rfd = "0.15"
+arboard = { version = "3", default-features = false }
+# Cloud sync: HTTPS client (rustls on ring, bundled roots), crypto, pairing QR codes.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ring = "0.17"
+qrcode = { version = "0.14", default-features = false }
+# Post-quantum half of device pairing (ML-KEM-768, FIPS 203); the same crate russh uses.
+ml-kem = "0.3.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
