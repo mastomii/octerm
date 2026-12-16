@@ -1,14 +1,12 @@
 # Builds every download and puts them in a draft GitHub release. Push a tag that matches the
 # version in Cargo.toml (git tag v0.1.0 && git push origin v0.1.0), then review the draft,
-# add the release notes and publish it. Pushes to a packaging/* or cross-platform branch, pull
-# requests and manual runs build the same files and keep them as a workflow artifact instead.
+# add the release notes and publish it. A manual run builds the same files and keeps them as a
+# workflow artifact instead.
 name: Release
 
 on:
   push:
     tags: ["v*"]
-    branches: ["cross-platform", "packaging/**"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
