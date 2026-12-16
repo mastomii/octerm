@@ -1,6 +1,6 @@
 [package]
 name = "octerm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Octerm: a fast, local-first SSH client. Hosts, terminal, SFTP, keys, snippets and port forwarding, with optional end-to-end encrypted sync through your own Cloudflare account."
 license = "MIT"
@@ -11,7 +11,7 @@ name = "octerm"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
 egui = "0.38.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -50,6 +50,15 @@ ml-kem = "0.3.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# Secrets at rest on macOS and Linux: a device key in the system keychain (see src/vault.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring-core = "1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring-core = "1"
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

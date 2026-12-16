@@ -111,7 +111,7 @@ impl App {
             }
             LockMsg::Set(r) => self.lock_dialog_done(r, "App password set. Octerm's data on this computer is now encrypted with it."),
             LockMsg::Changed(r) => self.lock_dialog_done(r, "App password changed."),
-            LockMsg::Off(r) => self.lock_dialog_done(r, "App password removed. The data is back to DPAPI protection only."),
+            LockMsg::Off(r) => self.lock_dialog_done(r, &format!("App password removed. The data is back to {} protection only.", crate::vault::protection_name())),
         }
     }
 
@@ -275,8 +275,10 @@ impl App {
         let (title, sub) = match d {
             LockDialog::Set { .. } => ("Set an app password", "Encrypts Octerm's data on this computer"),
             LockDialog::Change { .. } => ("Change the app password", "The data stays as it is"),
-            LockDialog::Off { .. } => ("Remove the app password", "Back to DPAPI protection only"),
+            LockDialog::Off { .. } => ("Remove the app password", ""),
         };
+        let off_sub = format!("Back to {} protection only", crate::vault::protection_name());
+        let sub = if sub.is_empty() { off_sub.as_str() } else { sub };
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (_, backdrop) = w::modal(ctx, &pal, "lock-dialog", 460.0, |ui| {
             if w::dialog_header(ui, &pal, title, sub) {
@@ -310,7 +312,7 @@ impl App {
                     (error, r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 }
                 LockDialog::Off { pw, error, .. } => {
-                    w::hint(ui, &pal, "The data files are written without the password layer again. Passwords and keys stay sealed with DPAPI.");
+                    w::hint(ui, &pal, &format!("The data files are written without the password layer again. Passwords and keys stay sealed with {}.", crate::vault::protection_name()));
                     ui.add_space(12.0);
                     label(ui, "Current password");
                     let r = ui.add_enabled_ui(!busy, |ui| w::password_field(ui, &pal, pw, "Current password", "lock-off")).inner;

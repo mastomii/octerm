@@ -1,6 +1,6 @@
 ﻿; Windows installer for Octerm, built with Inno Setup 6 (https://jrsoftware.org/isinfo.php).
 ; Normally run through packaging\package.ps1, which passes the version and paths:
-;   ISCC.exe /DAppVersion=0.1.0 /DExe=..\target\release\octerm.exe /DOutDir=..\dist packaging\octerm.iss
+;   ISCC.exe /DAppVersion=0.2.0 /DExe=..\target\release\octerm.exe /DOutDir=..\dist packaging\octerm.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"

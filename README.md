@@ -38,7 +38,7 @@ to, through your own Cloudflare account and end-to-end encrypted.
 - **Keys and fingerprints** - generate Ed25519, ECDSA or RSA keys, install them on a server in one
   step, and check every server's host key on each connection.
 - **Secrets sealed at rest** - passwords, passphrases and private keys are encrypted with Windows
-  DPAPI, so only your Windows account can read them.
+  DPAPI, or with a key in the macOS Keychain or the Linux keyring, so only your account can read them.
 - **Sync you own** - a free Cloudflare Worker and D1 database in your own account, set up with one
   token. Devices join with a code or a QR scan; nothing leaves a device unencrypted.
 - **Fluid, quiet UI** - dark navy or warm light themes with a crossfade, eased hovers and dialogs
@@ -112,16 +112,22 @@ to, through your own Cloudflare account and end-to-end encrypted.
 
 ## Download
 
-Get both from the [latest release](../../releases/latest).
+Get them from the [latest release](../../releases/latest).
 
 | File | What it is |
 | --- | --- |
-| `octerm-0.1.0-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin and adds a Start menu entry (and, if you want, a desktop shortcut). |
-| `octerm-0.1.0-windows-x64-portable.zip` | Portable build. Unzip anywhere and run `Octerm.exe`. Servers, keys and settings stay in the `data` folder beside it. |
+| `octerm-<version>-setup.exe` | Installer for Windows 10 and 11 (x64). Installs for your user without asking for admin and adds a Start menu entry (and, if you want, a desktop shortcut). |
+| `octerm-<version>-windows-x64-portable.zip` | Portable Windows build. Unzip anywhere and run `Octerm.exe`. Servers, keys and settings stay in the `data` folder beside it. |
+| `octerm-<version>-macos-universal.dmg` | macOS 11 or newer, one app for both Apple silicon and Intel. Drag Octerm to Applications. The `.zip` holds the same app. |
+| `octerm-<version>-linux-x86_64.tar.gz` | Linux on x86-64 (glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later). Unpack and run `./octerm`, or `./install.sh` to add it to your applications menu. |
+| `octerm-<version>-linux-aarch64.tar.gz` | The same for 64-bit ARM Linux. |
 
-Windows SmartScreen may warn about an unrecognized app because the files are not code-signed yet.
-Choose **More info → Run anyway**. `SHA256SUMS.txt` on the release page lists checksums for both
-files.
+None of the files are code-signed yet. Windows SmartScreen may warn about an unrecognized app:
+choose **More info → Run anyway**. macOS says the app cannot be checked for malicious software: open
+it once with right-click → **Open** (or System Settings → Privacy & Security → **Open Anyway**).
+`SHA256SUMS.txt` on the release page lists the checksums of every file.
+
+The macOS and Linux builds are new and less tested than the Windows one; reports are welcome.
 
 <br />
 
@@ -273,15 +279,17 @@ device keeps its own local copy; the others see that the server is gone and turn
 
 ## Building from source
 
-You need Windows 10 or 11 and a recent stable Rust toolchain.
+You need a recent stable Rust toolchain on Windows 10 or 11, macOS 11 or newer, or Linux. On
+Debian and Ubuntu, also install the window-system headers:
+`sudo apt install libxkbcommon-dev libgl1-mesa-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`.
 
 ```powershell
 cargo run --release        # build and start
 cargo test                 # unit and end-to-end tests
 ```
 
-The binary is written to `target\release\octerm.exe`, with the app icon embedded. It carries its
-own fonts and needs no installer.
+The binary is written to `target/release/octerm` (`octerm.exe` on Windows, with the app icon
+embedded). It carries its own fonts and needs no installer.
 
 <details>
 <summary><b>Tests, packages and screenshots</b></summary>
@@ -313,6 +321,16 @@ powershell -ExecutionPolicy Bypass -File packaging\package.ps1
 
 Add `-NoInstaller` to build only the portable zip, or `-SkipBuild` to package the last build.
 
+**macOS and Linux packages.** On a Mac, `packaging/package-macos.sh` builds `Octerm.app` for
+Apple silicon and Intel (joined with `lipo`), signs it ad hoc and writes the `.dmg` and `.zip`. On
+Linux, `packaging/package-linux.sh` writes the `.tar.gz` for the machine's architecture; build on
+the oldest distribution you want to support.
+
+**Releases.** [`.github/workflows/release.yml`](.github/workflows/release.yml) builds every
+download on GitHub Actions when a `v*` tag is pushed (the tag must match the version in
+`Cargo.toml`) and puts them, with `SHA256SUMS.txt`, in a draft release to review and publish.
+[`ci.yml`](.github/workflows/ci.yml) builds and tests on all three systems for every push to `main`.
+
 **Screenshots.** `octerm.exe --screenshot out.png` starts with sample data (your own data is not
 read or written), renders one frame and exits. Options:
 
@@ -331,7 +349,8 @@ screen. The app icon is the mint mark alone (no tile), written from the same out
 target\release\octerm.exe --export-brand assets
 ```
 
-This rewrites `assets/icon.png` (256 px) and `assets/octerm.ico` (16 to 256 px); the next build
+This rewrites `assets/icon.png` (256 px), `assets/octerm.ico` (16 to 256 px), `assets/octerm.icns`
+(macOS, 16 to 1024 px) and `assets/icon-512.png` (Linux); the next build
 embeds them.
 </details>
 
@@ -370,13 +389,19 @@ Octerm keeps everything in one data folder, chosen in this order:
 | --- | --- |
 | `OCTERM_HOME` | The environment variable is set |
 | `data` next to `Octerm.exe` | That folder exists, as in the portable zip |
-| `%APPDATA%\Octerm` | Otherwise, including installed copies |
+| `%APPDATA%\Octerm` | Otherwise on Windows, including installed copies |
+| `~/Library/Application Support/Octerm` | Otherwise on macOS |
+| `$XDG_DATA_HOME/octerm` (`~/.local/share/octerm`) | Otherwise on Linux |
 
 The data folder holds:
 
 - `octerm.json` - servers, groups, keys, commands, tunnels, fingerprints, history and settings.
-  Passwords, passphrases and private keys in it are encrypted with Windows DPAPI, so only your
-  Windows account on this computer can read them.
+  Passwords, passphrases and private keys in it are encrypted, so only your account on this
+  computer can read them. Windows uses DPAPI. macOS and Linux use AES-256-GCM with a random
+  device key kept in the login Keychain or the Secret Service keyring (GNOME Keyring, KWallet);
+  where there is no keyring, as on a server without a desktop session, the key is kept in
+  `vault.key` in the data folder, readable only by you, the way ssh keeps its keys. Below,
+  "sealed with DPAPI" means this protection on macOS and Linux.
 - `sync.json` - only while sync is on: the sync server, this device's login and the vault key
   (both sealed with DPAPI), and what was last synced.
 - `logs\` - session transcripts, when recording is on (Settings → SSH).
@@ -394,9 +419,9 @@ it is put back (or you start over), so the encrypted data is never overwritten. 
 being recorded when the password is set are encrypted as soon as they end.
 
 A backup (Settings → Data & backup) is one JSON file. Secrets are left out unless you turn on
-**Include secrets**, in which case they are written in plain text. Because DPAPI ties secrets to
-one Windows account, moving a portable copy to another computer keeps servers but not their
-passwords and keys; use sync or a backup with secrets to move those.
+**Include secrets**, in which case they are written in plain text. Because DPAPI and the keychain
+tie secrets to one account on one computer, moving a data folder to another computer keeps servers
+but not their passwords and keys; use sync or a backup with secrets to move those.
 
 The installer puts the program in `%LOCALAPPDATA%\Programs\Octerm` (or `Program Files` for an
 all-users install). Uninstalling removes the program but keeps the data folder, so a reinstall
@@ -425,7 +450,7 @@ src/
   conn.rs          connecting, jump servers, host keys, authentication
   forward.rs       port forwarding
   keys.rs          key generation, import and install;  sshconfig.rs  ~/.ssh/config import
-  model.rs         data model;  store.rs  saving and loading;  vault.rs  DPAPI
+  model.rs         data model;  store.rs  saving and loading;  vault.rs  DPAPI / keychain
   sync/            cloud sync: crypto, Cloudflare set-up, the sync cycle, pairing
   syncview.rs      Settings → Sync and its dialogs
   access.rs        the access log;  lock.rs  app password encryption;  lockview.rs  lock screen
@@ -435,7 +460,7 @@ src/
   demo.rs          sample data for screenshots
   e2e.rs           end-to-end tests against an in-process SSH server
 cloud/             the sync worker (worker.js) and a Node server that runs it locally
-packaging/         installer script (Inno Setup) and the packaging script
+packaging/         Windows installer (Inno Setup) and packaging scripts for Windows, macOS and Linux
 assets/            app icon and fonts
 docs/brand/        logo artwork (SVG): lockups for dark and light, icon variants
 docs/screenshots/  README screenshots

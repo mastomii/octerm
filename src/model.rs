@@ -51,7 +51,7 @@ fn d_view() -> String {
     "grid".into()
 }
 fn d_shell() -> String {
-    "powershell".into()
+    if cfg!(windows) { "powershell" } else { "default" }.into()
 }
 fn d_ka() -> u32 {
     30
