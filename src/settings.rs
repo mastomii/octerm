@@ -91,7 +91,7 @@ impl App {
     fn settings_appearance(&mut self, ui: &mut Ui) {
         let pal = self.pal.clone();
         group(ui, &pal, "Theme", |ui| {
-            row(ui, &pal, "Interface", "Dark navy, light, or follow Windows", |ui| {
+            row(ui, &pal, "Interface", "Dark navy, light, or follow the system", |ui| {
                 let sel = match self.db.settings.theme.as_str() {
                     "light" => 1,
                     "system" => 2,
@@ -331,11 +331,11 @@ impl App {
         group(ui, &pal, "Storage", |ui| {
             row(ui, &pal, "Data folder", &dir.to_string_lossy(), |ui| {
                 if w::secondary(ui, &pal, Some(Icon::Folder), "Open").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                    w::open_url(&dir.to_string_lossy());
                 }
             });
             ui.add_space(4.0);
-            w::hint(ui, &pal, "Passwords, passphrases and private keys are encrypted with Windows DPAPI: only your Windows account on this computer can read them.");
+            w::hint(ui, &pal, crate::vault::protection());
         });
         let mut import = false;
         group(ui, &pal, "Import", |ui| {

@@ -100,7 +100,7 @@ impl App {
         let pal = self.pal.clone();
         let mut gen = false;
         let mut imp = false;
-        header(ui, &pal, "Keys", self.db.keys.len(), "SSH keys for signing in without passwords. Private keys are sealed with your Windows account.", |ui| {
+        header(ui, &pal, "Keys", self.db.keys.len(), "SSH keys for signing in without passwords. Private keys are sealed on this device.", |ui| {
             gen = w::primary(ui, &pal, Some(Icon::Plus), "Generate key").clicked();
             imp = w::secondary(ui, &pal, Some(Icon::Import), "Import key").clicked();
         });

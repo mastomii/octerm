@@ -97,7 +97,7 @@ fn main() {
         let next = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
             "--export-brand" => {
-                // Write assets/icon.png and assets/octerm.ico from the vector artwork.
+                // Write the app icons (png, ico, icns) into the given folder from the vector artwork.
                 match brand::export(std::path::Path::new(&next)) {
                     Ok(()) => std::process::exit(0),
                     Err(e) => {

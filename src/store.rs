@@ -1,4 +1,5 @@
-//! Local storage: one JSON file in the user's app-data folder (`%APPDATA%\Octerm\octerm.json`)
+//! Local storage: one JSON file in the user's app-data folder (`%APPDATA%\Octerm` on Windows,
+//! `~/Library/Application Support/Octerm` on macOS, `~/.local/share/octerm` on Linux)
 //! plus one transcript file per logged session. Optional cloud sync lives apart (`sync/`). Writes are
 //! atomic (temp file, then rename) and secrets are sealed by `vault`.
 
@@ -17,17 +18,28 @@ pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("data"))).filter(|p| p.is_dir()) {
         return p;
     }
-    let dir = base_dir().join("Octerm");
+    let dir = app_dir();
     let _ = fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        // Only the owner may look inside, as with ~/.ssh.
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 
-fn base_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+/// The per-user data folder, by each system's convention.
+fn app_dir() -> PathBuf {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = env("HOME").unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(windows) {
+        env("APPDATA").unwrap_or(home).join("Octerm")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support").join("Octerm")
+    } else {
+        env("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share")).join("octerm")
+    }
 }
 
 pub fn db_path() -> PathBuf {

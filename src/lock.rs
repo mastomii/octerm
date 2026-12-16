@@ -84,9 +84,9 @@ fn data_key(password: &str) -> Result<Key, String> {
     let h = read_header()?;
     let salt = crypto::unb64(&h.salt)?;
     let pk = password_key(password, &salt, h.iter);
-    let sealed = crate::vault::open(&h.key);
+    let sealed = crate::vault::try_open(&h.key).unwrap_or_default();
     if sealed.is_empty() {
-        return Err("The lock file cannot be opened by this Windows account.".into());
+        return Err("The lock file cannot be opened by this user account on this computer.".into());
     }
     let k = crypto::open(&pk, "lock-key", &sealed).map_err(|_| "Wrong password.".to_string())?;
     crypto::key_from(&k)

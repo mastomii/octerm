@@ -345,7 +345,8 @@ pub fn paint_word(p: &egui::Painter, rect: Rect, oc: Color32, dark: bool, centre
     p.image(t.id(), rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-/// Write the icons the build and the installer use: `icon.png` (256 px) and `octerm.ico`.
+/// Write the icons the builds and installers use: `icon.png` (256 px), `octerm.ico` (Windows),
+/// `octerm.icns` (macOS) and `icon-512.png` (Linux).
 pub fn export(dir: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let png = |px: usize| -> Result<Vec<u8>, String> {
@@ -380,6 +381,33 @@ pub fn export(dir: &std::path::Path) -> Result<(), String> {
         ico.extend_from_slice(img);
     }
     std::fs::write(dir.join("octerm.ico"), ico).map_err(|e| e.to_string())?;
+    // An .icns for the macOS app bundle: PNG images, each under its own type code.
+    let entries: [(&[u8; 4], usize); 10] = [
+        (b"icp4", 16),
+        (b"icp5", 32),
+        (b"ic11", 32),
+        (b"ic12", 64),
+        (b"ic07", 128),
+        (b"ic13", 256),
+        (b"ic08", 256),
+        (b"ic14", 512),
+        (b"ic09", 512),
+        (b"ic10", 1024),
+    ];
+    let mut body = Vec::new();
+    for (code, px) in entries {
+        let img = png(px)?;
+        body.extend_from_slice(code);
+        body.extend_from_slice(&((img.len() + 8) as u32).to_be_bytes());
+        body.extend_from_slice(&img);
+    }
+    let mut icns = Vec::new();
+    icns.extend_from_slice(b"icns");
+    icns.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    icns.extend_from_slice(&body);
+    std::fs::write(dir.join("octerm.icns"), icns).map_err(|e| e.to_string())?;
+    // The Linux desktop icon.
+    std::fs::write(dir.join("icon-512.png"), png(512)?).map_err(|e| e.to_string())?;
     Ok(())
 }
 

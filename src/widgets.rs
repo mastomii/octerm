@@ -992,7 +992,7 @@ pub fn fmt_duration(ms: i64) -> String {
     }
 }
 
-/// Open a web address in the default browser.
+/// Open a web address in the default browser, or a file or folder with its default app.
 pub fn open_url(url: &str) {
     #[cfg(windows)]
     {

@@ -630,7 +630,7 @@ fn open_local(path: &str) -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
+        std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(path).spawn().map(|_| ())
     }
 }
 

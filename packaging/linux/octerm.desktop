@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Octerm
+GenericName=SSH Client
+Comment=SSH client with terminal, SFTP, port forwarding and encrypted sync
+Exec=octerm
+Icon=octerm
+Terminal=false
+Categories=Network;RemoteAccess;System;
+Keywords=ssh;sftp;terminal;remote;server;
+StartupWMClass=octerm

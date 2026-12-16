@@ -197,7 +197,7 @@ impl App {
 
         if self.db.hosts.is_empty() && self.db.groups.is_empty() {
             ui.add_space(40.0);
-            if w::empty_state(ui, &pal, Icon::Server, "Nothing saved yet", "Add a server to connect with one click. Passwords and keys are sealed with your Windows account before they touch the disk.", Some(("Add your first server", Icon::Plus))) {
+            if w::empty_state(ui, &pal, Icon::Server, "Nothing saved yet", "Add a server to connect with one click. Passwords and keys are sealed before they touch the disk.", Some(("Add your first server", Icon::Plus))) {
                 self.new_host();
             }
             ui.add_space(10.0);
@@ -621,7 +621,7 @@ impl App {
                         } else if let Some(k) = &inherited.2 {
                             format!("Uses the key \"{}\" from its group.", k)
                         } else {
-                            "Without a key or password, Octerm tries the Windows SSH agent and then asks you.".to_string()
+                            "Without a key or password, Octerm tries the SSH agent and then asks you.".to_string()
                         };
                         info_note(ui, &pal, &note, fw);
                         ui.add_space(6.0);
