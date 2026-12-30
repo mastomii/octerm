@@ -210,8 +210,9 @@ impl App {
                     if can_remember {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            w::switch(ui, &pal, &mut a.remember);
-                            ui.label(egui::RichText::new(if matches!(kind, SecretKind::Passphrase(_)) { "Remember the passphrase" } else { "Remember the password" }).size(12.5).color(pal.dim));
+                            let label = if matches!(kind, SecretKind::Passphrase(_)) { "Remember the passphrase" } else { "Remember the password" };
+                            w::switch(ui, &pal, &mut a.remember, label);
+                            ui.label(egui::RichText::new(label).size(12.5).color(pal.dim));
                         });
                     }
                     ui.add_space(18.0);

@@ -179,10 +179,10 @@ impl App {
                 ui.label(egui::RichText::new(format!("{:.2}", s.line_height)).size(12.5).color(pal.dim));
             });
             row(ui, &pal, "Bright bold text", "Show bold text in the bright colour variant", |ui| {
-                w::switch(ui, &pal, &mut s.brighten_bold_text);
+                w::switch(ui, &pal, &mut s.brighten_bold_text, "Bright bold text");
             });
             row(ui, &pal, "Highlight keywords", "Colour words like error, warning and ok", |ui| {
-                w::switch(ui, &pal, &mut s.keywords_highlighting);
+                w::switch(ui, &pal, &mut s.keywords_highlighting, "Highlight keywords");
             });
             ui.add_space(8.0);
             // Preview.
@@ -222,23 +222,23 @@ impl App {
                 }
             });
             row(ui, &pal, "Blink", "", |ui| {
-                w::switch(ui, &pal, &mut s.cursor_blink);
+                w::switch(ui, &pal, &mut s.cursor_blink, "Blink");
             });
         });
         let shells = self.shells.clone();
         group(ui, &pal, "Behaviour", |ui| {
             let s = &mut self.db.settings;
             row(ui, &pal, "Copy on select", "Selected text goes straight to the clipboard", |ui| {
-                w::switch(ui, &pal, &mut s.copy_on_select);
+                w::switch(ui, &pal, &mut s.copy_on_select, "Copy on select");
             });
             row(ui, &pal, "Right click pastes", "Instead of opening the context menu (copies when text is selected)", |ui| {
-                w::switch(ui, &pal, &mut s.right_click_to_paste);
+                w::switch(ui, &pal, &mut s.right_click_to_paste, "Right click pastes");
             });
             row(ui, &pal, "Alt acts as Meta", "Alt+key sends Esc+key, for Emacs and readline", |ui| {
-                w::switch(ui, &pal, &mut s.option_is_meta);
+                w::switch(ui, &pal, &mut s.option_is_meta, "Alt acts as Meta");
             });
             row(ui, &pal, "Visual bell", "Flash the terminal when a program rings the bell", |ui| {
-                w::switch(ui, &pal, &mut s.visual_bell);
+                w::switch(ui, &pal, &mut s.visual_bell, "Visual bell");
             });
             row(ui, &pal, "Scrollback", "Lines kept per session", |ui| {
                 let mut v = s.scrollback.to_string();
@@ -280,22 +280,22 @@ impl App {
         group(ui, &pal, "Security", |ui| {
             let s = &mut self.db.settings;
             row(ui, &pal, "Post-quantum key exchange", "Prefer ML-KEM and sntrup761 hybrids when the server offers them", |ui| {
-                w::switch(ui, &pal, &mut s.pqc_kex_enabled);
+                w::switch(ui, &pal, &mut s.pqc_kex_enabled, "Post-quantum key exchange");
             });
         });
         group(ui, &pal, "Sessions", |ui| {
             let s = &mut self.db.settings;
             row(ui, &pal, "Detect the operating system", "Run a harmless command after login to label servers", |ui| {
-                w::switch(ui, &pal, &mut s.detect_os);
+                w::switch(ui, &pal, &mut s.detect_os, "Detect the operating system");
             });
             row(ui, &pal, "Record sessions", "Keep transcripts on this computer for History", |ui| {
-                w::switch(ui, &pal, &mut s.session_logs);
+                w::switch(ui, &pal, &mut s.session_logs, "Record sessions");
             });
             row(ui, &pal, "Keep an access log", "Note which server was opened, when, and from which address; shared with your synced devices", |ui| {
-                w::switch(ui, &pal, &mut s.access_log);
+                w::switch(ui, &pal, &mut s.access_log, "Keep an access log");
             });
             row(ui, &pal, "Confirm before closing", "Ask before closing a live session", |ui| {
-                w::switch(ui, &pal, &mut s.confirm_close);
+                w::switch(ui, &pal, &mut s.confirm_close, "Confirm before closing");
             });
         });
     }
@@ -365,7 +365,7 @@ impl App {
         let mut restore = false;
         group(ui, &pal, "Backup", |ui| {
             row(ui, &pal, "Include secrets", "Passwords and private keys are written in plain text: keep such a file safe", |ui| {
-                w::switch(ui, &pal, &mut self.v.backup_secrets);
+                w::switch(ui, &pal, &mut self.v.backup_secrets, "Include secrets");
             });
             row(ui, &pal, "Export a backup", "Everything Octerm keeps, as one JSON file", |ui| {
                 export = w::secondary(ui, &pal, Some(Icon::Download), "Export…").clicked();

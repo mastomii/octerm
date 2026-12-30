@@ -47,7 +47,7 @@ impl Updates {
 
     pub fn settings(&mut self, ui: &mut egui::Ui, pal: &Palette, settings: &mut Settings) {
         ui.horizontal_wrapped(|ui| {
-            if w::switch(ui, pal, &mut settings.auto_update).changed() && settings.auto_update {
+            if w::switch(ui, pal, &mut settings.auto_update, "Automatically check and download").changed() && settings.auto_update {
                 self.next_check = 0.0;
             }
             ui.label("Automatically check and download");

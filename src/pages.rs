@@ -253,7 +253,7 @@ impl App {
                     if !d.pass.is_empty() {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            w::switch(ui, &pal, &mut d.save_pass);
+                            w::switch(ui, &pal, &mut d.save_pass, "Remember the passphrase");
                             ui.label(egui::RichText::new("Remember the passphrase").size(12.5).color(pal.dim));
                         });
                     }
@@ -479,7 +479,7 @@ impl App {
                 let x = tr.right() + 14.0;
                 let p = ui.painter();
                 let label = if pf.label.is_empty() { pf.pf_type.name().to_string() } else { pf.label.clone() };
-                let g = p.layout_no_wrap(label, theme::semibold(13.5), pal.text);
+                let g = p.layout_no_wrap(label.clone(), theme::semibold(13.5), pal.text);
                 let lw = g.size().x;
                 p.galley(pos2(x, r.top() + 15.0), g, pal.text);
                 let (st, sc) = if up {
@@ -507,7 +507,7 @@ impl App {
                     }
                     ui.add_space(8.0);
                     let mut on = running;
-                    if w::switch(ui, &pal, &mut on).on_hover_text(if running { "Stop" } else { "Start" }).clicked() {
+                    if w::switch(ui, &pal, &mut on, &label).on_hover_text(if running { "Stop" } else { "Start" }).clicked() {
                         toggle = Some((pf.id.clone(), on));
                     }
                 });

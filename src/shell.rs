@@ -199,6 +199,8 @@ impl App {
 
         // Quick connect.
         let (qr, qresp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        qresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, qresp.enabled(), "Quick connect"));
+        w::focus_ring(ui, &pal, &qresp);
         let h = motion::hover(ui, &qresp);
         ui.painter().rect(qr, 9.0, motion::mix(pal.control, pal.hover, h), Stroke::new(1.0, motion::mix(pal.border, pal.border_hi, h)), StrokeKind::Inside);
         icons::paint(ui.painter(), Rect::from_center_size(pos2(qr.left() + 18.0, qr.center().y), vec2(15.0, 15.0)), Icon::Bolt, pal.accent);
@@ -482,6 +484,8 @@ fn section_label(ui: &mut Ui, pal: &Palette, text: &str) {
 
 fn nav_row(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, count: Option<usize>, on: bool, live: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), NAV_ROW_H), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), on, label));
+    w::focus_ring(ui, pal, &resp);
     let h = motion::hover(ui, &resp);
     let fill = if on { pal.active } else { pal.hover.gamma_multiply(h) };
     ui.painter().rect_filled(r, 8.0, fill);

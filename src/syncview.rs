@@ -994,7 +994,7 @@ impl App {
                 w::hint(ui, &pal, "Keep it in a password manager or print it. Anyone with this key and your sync server can read your synced data, and Octerm cannot recover it for you.");
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    w::switch(ui, &pal, saved);
+                    w::switch(ui, &pal, saved, "I have saved my recovery key");
                     ui.label(RichText::new("I have saved my recovery key").size(13.0).color(pal.text));
                 });
                 ui.add_space(16.0);
@@ -1055,7 +1055,7 @@ impl App {
                         code_field(ui, recovery, "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX", 14.0, 32);
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            w::switch(ui, &pal, main);
+                            w::switch(ui, &pal, main, "Make this computer the main device");
                             ui.label(RichText::new("Make this computer the main device").size(12.5).color(pal.text))
                                 .on_hover_text("The main device removes devices and makes new recovery keys. Turn this on when the old main device is lost.");
                         });
