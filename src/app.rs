@@ -713,7 +713,7 @@ impl App {
                         match &mut self.tabs[i].kind {
                             TabKind::Term(t) => {
                                 t.finish_log(&mut self.db, "reconnect");
-                                t.reconnect(&self.db.settings, asker, &self.ctx);
+                                t.reconnect(&self.db, asker, &self.ctx);
                             }
                             TabKind::Sftp(s) => s.reconnect(asker, &self.ctx),
                         }

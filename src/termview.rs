@@ -131,18 +131,36 @@ impl TermTab {
     }
 
     pub fn ssh(t: Target, host: Option<&Host>, s: &Settings, asker: Asker, ctx: &egui::Context) -> TermTab {
-        let sub = format!("{}{}{}", if t.username.is_empty() { String::new() } else { format!("{}@", t.username) }, t.address, if t.port == 22 { String::new() } else { format!(":{}", t.port) });
-        let mut tab = TermTab::blank(t.label.clone(), sub, s);
-        if let Some(h) = host {
-            tab.host_id = h.id.clone();
-            tab.scheme = h.color_scheme.clone();
-            tab.env = h.env.clone();
-            tab.startup = h.startup_command.clone();
-            tab.os = h.os.clone();
-        }
-        tab.target = Some(t);
+        let mut tab = TermTab::blank(String::new(), String::new(), s);
+        tab.configure_ssh(t, host);
         tab.spawn(s, asker, ctx);
         tab
+    }
+
+    fn configure_ssh(&mut self, t: Target, host: Option<&Host>) {
+        self.title = t.label.clone();
+        self.subtitle = format!("{}{}{}", if t.username.is_empty() { String::new() } else { format!("{}@", t.username) }, t.address, if t.port == 22 { String::new() } else { format!(":{}", t.port) });
+        if let Some(h) = host {
+            self.host_id = h.id.clone();
+            self.scheme = h.color_scheme.clone();
+            self.env = h.env.clone();
+            self.startup = h.startup_command.clone();
+            self.os = h.os.clone();
+        }
+        self.target = Some(t);
+    }
+
+    fn refresh_ssh(&mut self, db: &Db) -> Result<(), &'static str> {
+        if self.host_id.is_empty() {
+            return Ok(()); // Quick Connect has no saved profile.
+        }
+        self.target = None;
+        let h = db.host(&self.host_id).ok_or("This server was removed.")?;
+        if h.address.trim().is_empty() {
+            return Err("This server has no address yet.");
+        }
+        self.configure_ssh(Target::from_host(db, h), Some(h));
+        Ok(())
     }
 
     pub fn local(shell: &str, s: &Settings, ctx: &egui::Context) -> Result<TermTab, String> {
@@ -180,7 +198,7 @@ impl TermTab {
         self.bytes = 0;
     }
 
-    pub fn reconnect(&mut self, s: &Settings, asker: Asker, ctx: &egui::Context) {
+    pub fn reconnect(&mut self, db: &Db, asker: Asker, ctx: &egui::Context) {
         self.backend = None;
         self.parser.process(b"\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
         if let Some(shell) = self.local.clone() {
@@ -191,8 +209,10 @@ impl TermTab {
                 }
                 Err(e) => self.conn = Conn::Failed(e),
             }
+        } else if let Err(reason) = self.refresh_ssh(db) {
+            self.conn = Conn::Failed(reason.into());
         } else {
-            self.spawn(s, asker, ctx);
+            self.spawn(&db.settings, asker, ctx);
         }
         self.focus_req = true;
     }
@@ -1376,4 +1396,43 @@ fn overlay_card(ui: &mut Ui, pal: &Palette, rect: Rect, add: impl FnOnce(&mut Ui
     p.rect(rect, 14.0, pal.elevated, Stroke::new(1.0, pal.border_hi), StrokeKind::Inside);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(20.0)).layout(egui::Layout::top_down(egui::Align::Min)));
     add(&mut cui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_reloads_saved_server_and_keeps_quick_connect() {
+        let mut db = Db::default();
+        let mut h = Host::blank(0);
+        h.address = "old.example".into();
+        h.group = Some("group".into());
+        let mut tab = TermTab::blank(String::new(), String::new(), &db.settings);
+        tab.configure_ssh(Target::from_host(&db, &h), Some(&h));
+
+        db.groups.push(crate::model::Group { id: "group".into(), username: "deploy".into(), port: 2222, ..Default::default() });
+        h.address = "new.example".into();
+        h.label = "Updated".into();
+        h.startup_command = "pwd".into();
+        h.env.push(("LANG".into(), "C".into()));
+        h.color_scheme = "Nord".into();
+        db.hosts.push(h);
+        tab.refresh_ssh(&db).unwrap();
+        assert_eq!(tab.target.as_ref().unwrap().address, "new.example");
+        assert_eq!(tab.title, "Updated");
+        assert_eq!(tab.subtitle, "deploy@new.example:2222");
+        assert_eq!(tab.startup, "pwd");
+        assert_eq!(tab.env, db.hosts[0].env);
+        assert_eq!(tab.scheme, "Nord");
+
+        db.hosts.clear();
+        assert!(tab.refresh_ssh(&db).is_err());
+        assert!(tab.target.is_none());
+
+        let mut quick = TermTab::blank(String::new(), String::new(), &db.settings);
+        quick.configure_ssh(Target::quick("dev@quick.example", &db).unwrap(), None);
+        quick.refresh_ssh(&db).unwrap();
+        assert_eq!(quick.target.as_ref().unwrap().address, "quick.example");
+    }
 }
