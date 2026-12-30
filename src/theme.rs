@@ -5,6 +5,8 @@
 //! face (the wordmark is vector artwork, see `brand`), and the terminal uses a system monospace font.
 
 use egui::{Color32, Context, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+use egui::epaint::text::{has_emoji_presentation, FontPriority, GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, RasterizedGlyph};
+use twemoji_assets::png::PngTwemojiAsset;
 
 pub const SIDEBAR_WIDTH: f32 = 248.0;
 
@@ -251,6 +253,59 @@ fn fonts_dir() -> std::path::PathBuf {
     std::path::Path::new(&windir).join("Fonts")
 }
 
+fn emoji_asset(cluster: &str) -> Option<&'static PngTwemojiAsset> {
+    // Twemoji's lookup reads at most ten scalars. Never render just a prefix.
+    if cluster.is_ascii() || cluster.chars().nth(10).is_some() {
+        return None;
+    }
+    if cluster.is_ascii() {
+        return None;
+    }
+    let joined = cluster.contains('\u{200d}');
+    if cluster.contains('\u{fe0e}') || !(joined || cluster.ends_with('\u{20e3}') || has_emoji_presentation(cluster)) {
+        return None;
+    }
+    // Twemoji omits VS16 on symbols, keycaps and a few joined sequences.
+    PngTwemojiAsset::from_emoji(cluster).or_else(|| {
+        let mut normalized = cluster.replace('\u{fe0f}', "");
+        if joined {
+            if let Some(asset) = PngTwemojiAsset::from_emoji(&normalized) {
+                return Some(asset);
+            }
+            normalized = normalized.split('\u{200d}').map(|part| {
+                if !has_emoji_presentation(part) && PngTwemojiAsset::from_emoji(part).is_some() {
+                    format!("{part}\u{fe0f}")
+                } else {
+                    part.to_owned()
+                }
+            }).collect::<Vec<_>>().join("\u{200d}");
+        }
+        PngTwemojiAsset::from_emoji(&normalized)
+    })
+}
+
+fn color_emoji(request: &GlyphRasterizerRequest<'_>) -> Option<RasterizedGlyph> {
+    let png = emoji_asset(request.cluster)?;
+    let mut pixels = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
+    // Resize premultiplied pixels so transparent edges don't darken small glyphs.
+    for pixel in pixels.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for c in &mut pixel.0[..3] {
+            *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+        }
+    }
+    let size = request.font_size_px.round().clamp(1.0, egui::epaint::text::MAX_GLYPH_SIZE as f32);
+    let scaled = image::imageops::resize(&pixels, size as u32, size as u32, image::imageops::FilterType::Triangle);
+    Some(RasterizedGlyph {
+        bitmap: GlyphBitmap {
+            image: egui::ColorImage::from_rgba_premultiplied([size as usize; 2], &scaled),
+            offset_px: egui::vec2(0.0, -(size * 0.85).round()),
+            is_color: true,
+        },
+        advance_px: size,
+    })
+}
+
 /// Load Inter, symbol fallbacks and the terminal face `mono` (a display name
 /// from `mono_font_names`). Returns true when a real bold face was found for the terminal.
 pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
@@ -335,6 +390,7 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
     fonts.families.insert(FontFamily::Name("term".into()), term);
     fonts.families.insert(FontFamily::Name("term-bold".into()), term_bold);
     ctx.set_fonts(fonts);
+    ctx.add_glyph_rasterizer(GlyphRasterizer::new("octerm::emoji", color_emoji).with_priority(FontPriority::Highest));
     has_bold
 }
 
@@ -347,6 +403,12 @@ fn fallback_glyphs_reach_interface_and_both_terminal_faces() {
             for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("semibold".into()), FontFamily::Name("term".into()), FontFamily::Name("term-bold".into())] {
                 let font = egui::FontId::new(14.0, family);
                 assert!(fonts.has_glyphs(&font, "éΩЖ─│😀🚀"));
+                for sample in ["😀", "🇮🇩", "👩🏽‍💻", "👨‍👩‍👧‍👦", "👁️‍🗨️", "1️⃣", "1\u{20e3}", "❤️", "🏳️‍🌈", "🏳‍🌈"] {
+                    let galley = fonts.layout_no_wrap(sample.into(), font.clone(), Color32::WHITE);
+                    assert!(galley.rows[0].row.glyphs[0].is_color, "{sample} in {font:?}");
+                }
+                let plain = fonts.layout_no_wrap("A1#♥✔😀\u{fe0e}".into(), font.clone(), Color32::WHITE);
+                assert!(plain.rows[0].row.glyphs.iter().all(|g| !g.is_color));
                 for (name, sample) in [
                     ("msyh.ttc", "中文日本語"),
                     ("malgun.ttf", "한국어"),
