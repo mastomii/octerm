@@ -539,6 +539,7 @@ impl App {
                 icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), Icon::Cloud, fg);
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width() - 150.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let title = if self.sync.busy {
                         "Syncing…".to_string()
@@ -603,9 +604,10 @@ impl App {
                     icons::paint(ui.painter(), r, if phone { Icon::Phone } else { Icon::Monitor }, pal.dim);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 180.0);
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&d.name).size(13.0).color(pal.text));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&d.name).size(13.0).color(pal.text)).wrap());
                             if d.main {
                                 w::badge(ui, "Main device", pal.amber, pal.amber.gamma_multiply(0.14), None, None)
                                     .on_hover_text("Removes devices and makes new recovery keys. No other device can remove it.");

@@ -33,9 +33,11 @@ fn row(ui: &mut Ui, pal: &Palette, title: &str, desc: &str, control: impl FnOnce
     ui.horizontal(|ui| {
         ui.set_min_height(40.0);
         ui.vertical(|ui| {
+            // Leave room for the widest control row (the three app-lock actions).
+            ui.set_max_width(ui.available_width() - 300.0);
             ui.label(egui::RichText::new(title).size(13.0).color(pal.text));
             if !desc.is_empty() {
-                ui.label(egui::RichText::new(desc).size(11.5).color(pal.faint));
+                ui.add(egui::Label::new(egui::RichText::new(desc).size(11.5).color(pal.faint)).wrap());
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
@@ -43,14 +45,8 @@ fn row(ui: &mut Ui, pal: &Palette, title: &str, desc: &str, control: impl FnOnce
 }
 
 impl App {
-    pub fn settings_page(&mut self, ui: &mut Ui) {
+    fn settings_nav(&mut self, ui: &mut Ui, nav: Rect) {
         let pal = self.pal.clone();
-        w::page_title(ui, &pal, "Settings", None, "");
-        ui.add_space(16.0);
-        let full = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
-        let nav = Rect::from_min_size(full.min, vec2(200.0, full.height()));
-        let content = Rect::from_min_max(pos2(nav.right() + 28.0, full.top()), full.max);
-
         let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(nav).layout(egui::Layout::top_down(egui::Align::Min)));
         let mut rects = Vec::new();
         for (i, (name, icon)) in SECTIONS.iter().enumerate() {
@@ -69,11 +65,30 @@ impl App {
             let y = motion::glide(ui.ctx(), egui::Id::new("set-ind"), r.center().y);
             nui.painter().rect_filled(Rect::from_center_size(pos2(r.left() + 1.5, y), vec2(3.0, 16.0)), 2.0, pal.accent);
         }
+    }
 
+    pub fn settings_page(&mut self, ui: &mut Ui) {
+        let compact = ui.available_width() < 880.0;
+        ui.horizontal(|ui| {
+            w::page_title(ui, &self.pal, "Settings", None, "");
+            if compact {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let options: Vec<_> = SECTIONS.iter().enumerate().map(|(i, (title, _))| (i, title.to_string())).collect();
+                    w::select(ui, "settings-section", &mut self.v.settings_section, &options, 190.0);
+                });
+            }
+        });
+        ui.add_space(16.0);
+        let mut content = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
+        if !compact {
+            let nav = Rect::from_min_size(content.min, vec2(200.0, content.height()));
+            self.settings_nav(ui, nav);
+            content.min.x = nav.right() + 28.0;
+        }
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(egui::Layout::top_down(egui::Align::Min)));
         let before = self.db.settings.clone();
         egui::ScrollArea::vertical().id_salt(("settings", self.v.settings_section)).auto_shrink([false, false]).show(&mut cui, |ui| {
-            ui.set_max_width(760.0);
+            ui.set_max_width(ui.available_width().min(760.0));
             match self.v.settings_section {
                 0 => self.settings_appearance(ui),
                 1 => self.settings_terminal(ui),
@@ -397,10 +412,7 @@ impl App {
             });
         });
         ui.add_space(22.0);
-        ui.scope(|ui| {
-            ui.set_max_width(ui.available_width().min(ui.clip_rect().right() - ui.cursor().left() - 12.0));
-            group(ui, &pal, "Updates", |ui| self.updates.settings(ui, &pal, &mut self.db.settings));
-        });
+        group(ui, &pal, "Updates", |ui| self.updates.settings(ui, &pal, &mut self.db.settings));
         group(ui, &pal, "Keyboard shortcuts", |ui| {
             let list = [
                 ("Ctrl Shift P", "Quick connect and command palette"),
