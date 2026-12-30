@@ -25,7 +25,7 @@ pub enum Event {
 }
 
 enum CmdTx {
-    Tokio(tokio::sync::mpsc::UnboundedSender<Cmd>),
+    Tokio(tokio::sync::mpsc::UnboundedSender<Cmd>, tokio::sync::watch::Sender<bool>),
     Std(std::sync::mpsc::Sender<Cmd>),
 }
 
@@ -37,7 +37,10 @@ pub struct Backend {
 impl Backend {
     pub fn send(&self, c: Cmd) {
         match &self.tx {
-            CmdTx::Tokio(t) => {
+            CmdTx::Tokio(t, cancel) => {
+                if matches!(c, Cmd::Close) {
+                    let _ = cancel.send(true);
+                }
                 let _ = t.send(c);
             }
             CmdTx::Std(t) => {
@@ -64,6 +67,8 @@ pub struct SshOpts {
 
 pub fn spawn_ssh(t: Target, asker: Asker, o: SshOpts, ctx: egui::Context) -> Backend {
     let (ctx_tx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+    // Cancel setup independently of resize/input commands queued for the live shell.
+    let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
     let (etx, erx) = std::sync::mpsc::channel::<Event>();
     conn::runtime().spawn(async move {
         let send = |e: Event| {
@@ -76,13 +81,23 @@ pub fn spawn_ssh(t: Target, asker: Asker, o: SshOpts, ctx: egui::Context) -> Bac
             let _ = ptx.send(Event::Status(s));
             pctx.request_repaint();
         };
-        let sess = match conn::connect(&t, &asker, None, &progress).await {
+        let connected = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return,
+            result = conn::connect(&t, &asker, None, &progress) => result,
+        };
+        let sess = match connected {
             Ok(s) => s,
             Err(e) => return send(Event::Failed(e)),
         };
         send(Event::Authenticated { password: sess.typed_password.clone(), passphrase: sess.typed_passphrase.clone(), link: sess.link.clone() });
         progress("Starting the shell…".into());
-        let ch = match sess.handle.channel_open_session().await {
+        let opened = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return,
+            result = sess.handle.channel_open_session() => result,
+        };
+        let ch = match opened {
             Ok(c) => c,
             Err(e) => return send(Event::Failed(format!("The server refused a session: {}", e))),
         };
@@ -98,13 +113,25 @@ pub fn spawn_ssh(t: Target, asker: Asker, o: SshOpts, ctx: egui::Context) -> Bac
         if let Err(e) = ch.request_pty(false, &term, o.cols as u32, o.rows as u32, 0, 0, &[]).await {
             return send(Event::Failed(format!("The server refused a terminal: {}", e)));
         }
-        if let Err(e) = ch.request_shell(false).await {
+        let shell = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return,
+            result = ch.request_shell(false) => result,
+        };
+        if let Err(e) = shell {
             return send(Event::Failed(format!("The server refused a shell: {}", e)));
+        }
+        if *cancelled.borrow() {
+            return;
         }
         send(Event::Connected);
         let (mut rd, wr) = ch.split();
         if !o.startup.trim().is_empty() {
-            let _ = wr.data_bytes(format!("{}\r", o.startup.trim()).into_bytes()).await;
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => return,
+                _ = wr.data_bytes(format!("{}\r", o.startup.trim()).into_bytes()) => {}
+            }
         }
         let detect = o.detect_os;
         let os_fut = async {
@@ -161,7 +188,7 @@ pub fn spawn_ssh(t: Target, asker: Asker, o: SshOpts, ctx: egui::Context) -> Bac
         };
         send(Event::Closed(why));
     });
-    Backend { tx: CmdTx::Tokio(ctx_tx), rx: erx }
+    Backend { tx: CmdTx::Tokio(ctx_tx, cancel), rx: erx }
 }
 
 /// Shells that can be offered on this machine: (id, label).
@@ -345,13 +372,12 @@ impl vt100::Callbacks for Cb {
         match (i1, c) {
             // DSR: status report and cursor position report.
             (None, 'n') if first == 5 => self.replies.extend_from_slice(b"\x1b[0n"),
-            (None, 'n') if first == 6 => {
+            (prefix @ (None | Some(b'?')), 'n') if first == 6 => {
                 let (row, col) = screen.cursor_position();
-                self.replies.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
-            }
-            (Some(b'?'), 'n') if first == 6 => {
-                let (row, col) = screen.cursor_position();
-                self.replies.extend_from_slice(format!("\x1b[?{};{}R", row + 1, col + 1).as_bytes());
+                // Pending wrap is an internal position one past the last visible column.
+                let col = col.min(screen.size().1.get() - 1) + 1;
+                let private = if prefix.is_some() { "?" } else { "" };
+                self.replies.extend_from_slice(format!("\x1b[{private}{};{col}R", row + 1).as_bytes());
             }
             // Primary device attributes: a VT220-class terminal with ANSI colour.
             (None, 'c') if first == 0 => self.replies.extend_from_slice(b"\x1b[?62;22c"),
@@ -363,6 +389,17 @@ impl vt100::Callbacks for Cb {
 }
 
 pub type Parser = vt100::Parser<Cb>;
+
+#[test]
+fn cursor_reports_stay_inside_the_margin_without_forcing_wrap() {
+    for text in ["12345678", "123456👩🏽‍💻", "123456🇮🇩"] {
+        let mut parser = new_parser(2, 8, 0);
+        parser.process(text.as_bytes());
+        parser.process(b"\x1b[6n\x1b[?6nX\x1b[6n");
+        assert_eq!(parser.callbacks().replies, b"\x1b[1;8R\x1b[?1;8R\x1b[2;2R");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "X");
+    }
+}
 
 pub fn new_parser(rows: u16, cols: u16, scrollback: usize) -> Parser {
     vt100::Parser::new_with_callbacks(

@@ -29,8 +29,7 @@ to, through your own Cloudflare account and end-to-end encrypted.
 - **Servers, organised** - groups whose settings servers inherit (user, key, port, jump server,
   colours), tags, search, grid or list, and import from `~/.ssh/config`.
 - **A real terminal** - xterm-256color and truecolor, mouse reporting, scrollback search, copy on
-  select, 12 colour schemes, every monospace font on the system, local PowerShell, CMD, WSL and Git
-  Bash tabs.
+  select, 12 colour schemes, system monospace fonts, offline colour emoji and local shell tabs.
 - **Files on the server** - a file manager with upload, download, move, permissions and a built-in
   editor with syntax colours, or open a remote file in your own app and it uploads every save.
 - **Jump servers and tunnels** - connect through bastions (the status bar shows the route), and run
@@ -129,6 +128,18 @@ it once with right-click → **Open** (or System Settings → Privacy & Security
 
 The macOS and Linux builds are new and less tested than the Windows one; reports are welcome.
 
+### Updates
+
+Choose **Settings → About → Check now** to check GitHub for a newer stable release. By default,
+Octerm only shows a notification. Turn on **Automatically check and download** to check at launch
+and daily while open. Octerm downloads the matching package in the background and verifies its
+SHA-256 digest. If you dismiss the download notification once the package is ready, choose
+**Show update** in Settings → About to reopen it.
+
+The Windows installer opens only when you click **Install**. On macOS, open the disk image
+from the notification. On portable Windows and Linux, open the archive and unpack it manually.
+Keep your existing portable `data` folder when replacing the executable.
+
 <br />
 
 ## Features
@@ -144,6 +155,9 @@ Debian, Fedora, the Red Hat family, Arch, Manjaro, Alpine, openSUSE, NixOS, Rasp
 macOS, Windows, Linux). Servers can be imported from `~/.ssh/config`, including `IdentityFile` keys
 and `ProxyJump`.
 
+Press `Ctrl+Shift+P` for **Quick connect**. Search for a saved server and choose Terminal, Files
+or SFTP on the same row. Recent servers appear first, in the order you used them on this device.
+
 Anything that cannot be undone asks first: deleting a server, group, key, tunnel or command,
 removing a synced device, making a new recovery key, and closing an editor with unsaved changes.
 </details>
@@ -156,8 +170,12 @@ xterm-256color and truecolor, the alternate screen, bracketed paste, mouse repor
 with Shift+PgUp/PgDn, search in the scrollback, copy on select, right-click paste, font zoom, a
 blinking block, bar or underline cursor, keyword highlighting, a visual bell, and per-session logs.
 Connections can go through jump servers and support agent forwarding, compression, keep-alive, a
-startup command and post-quantum key exchange. Local tabs run PowerShell, PowerShell 7, Command
-Prompt, WSL or Git Bash.
+startup command and post-quantum key exchange. **Reconnect** picks up changes to a saved server
+and its group. Local tabs run PowerShell, PowerShell 7, Command Prompt, WSL or Git Bash on Windows
+and your login shell on macOS and Linux.
+
+Colour emoji work offline in the terminal and the rest of Octerm. Flags, skin tones and joined
+emoji stay together when text wraps. Select either half of a wide character to copy it in full.
 </details>
 
 <details>
@@ -171,15 +189,20 @@ to move), cut and paste between folders, permissions and delete. "Open on this c
 remote file in its own app (VS Code, Notepad++, an image viewer…) and uploads it back every time you
 save.
 
-**SFTP** shows the local computer and the server side by side, with drag and drop, multi-select,
-folder transfers with progress and cancel.
+**SFTP** shows the local computer and the server side by side, with drag and drop, multi-select
+and folder transfers with progress and cancel. Click a pane or press `F6` to switch sides.
+Shortcuts act on visible items in the highlighted pane. If the current folder fails to load,
+choose **Retry** to request its contents again.
 
 Uploading, downloading, pasting or renaming onto a name that already exists asks before it replaces
-the file, and lists every name that clashes.
+the file, and lists every name that clashes. Uploads and downloads write to a temporary file
+before replacing the destination.
 
 Both have a built-in editor with syntax colours for shell, Python, JS/TS, JSON, YAML, INI/TOML,
 `.env`, nginx, Dockerfile, SQL, Rust, Go, the C family, PHP, Ruby, Lua, HTML/XML, CSS and Markdown.
 The language is detected from the file name or its `#!` line and can be changed from the editor.
+The editor marks a revision as saved only after the server confirms it. If saving fails, your
+draft stays open so you can try again.
 </details>
 
 <details>
@@ -298,9 +321,9 @@ embedded). It carries its own fonts and needs no installer.
 **Tests.** The SSH tests start a small SSH and SFTP server inside the test process and drive the
 real client code against it: password login and prompts, cancelling a login, terminal sessions,
 key generation and install, key and passphrase logins, every SFTP operation, local and SOCKS port
-forwards, and a local Windows shell through ConPTY. The sync test runs the real worker on Node's
-built-in SQLite ([`cloud/devserver.mjs`](cloud/devserver.mjs), Node 22.5 or newer; skipped without
-Node) and syncs devices through it: set-up, pairing, merging, deletes, edits on both sides,
+forwards and a local shell. CI uses Node 24 for the sync tests. Local runs skip them only if Node
+is missing. [`cloud/devserver.mjs`](cloud/devserver.mjs) runs the real worker on Node's built-in
+SQLite. The tests cover set-up, pairing, merging, deletes, edits on both sides,
 recovery, the main device rules, removing a device and starting over. One live test reaches the Cloudflare API and is
 `#[ignore]`d:
 
@@ -337,6 +360,7 @@ read or written), renders one frame and exits. Options:
 - `--page keys|forwards|snippets|known|history|history-access|settings|settings-terminal|settings-ssh|settings-data|settings-data-lock|settings-sync|settings-sync-on|settings-sync-member|settings-sync-old|settings-about|group|list|collapsed|locked|lock-missing|long`
 - `--tab term|sftp|files`
 - `--dialog host|host-login|host-advanced|newhost|palette|key|hostkey|changed|password|forward|snippet|import|find|snippets|editor|sync-setup|sync-existing|sync-key|sync-join|sync-join-wait|sync-recover|sync-add|sync-ask|sync-main|sync-update|sync-remove|sync-delete|replace|editor-discard|lock-set|lock-change|lock-off`
+- `--dialog update-download|update-ready` for the update notifications
 - `--light`
 
 The pictures in `docs/screenshots` were made this way.
@@ -361,6 +385,7 @@ embeds them.
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Shift+P` | Quick connect and command palette |
+| `Enter` / `Shift+Enter` / `Ctrl+Enter` | Open Terminal / Files / SFTP for the highlighted server in Quick connect |
 | `Ctrl+Shift+T` | New local terminal |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab (also `Ctrl+PgDn` / `Ctrl+PgUp`) |
 | `Ctrl+Shift+W` | Close the current tab |
@@ -373,7 +398,10 @@ embeds them.
 | `Ctrl+Shift+B` | Show or hide the side menu |
 | `Ctrl+Shift+L` | Lock Octerm (when an app password is set) |
 | `Ctrl+X` / `Ctrl+V` | Cut and paste files on the server |
-| `F2`, `F5`, `Delete`, `Ctrl+A` | Rename, refresh, delete, select all in Files and SFTP |
+| `F6` | Switch between local and remote panes in SFTP |
+| `Enter` / `Backspace` | Open the selected item / go up one folder in Files and SFTP |
+| `F2`, `F5`, `Delete`, `Ctrl+A` | Rename, refresh, delete, select all visible items in Files and SFTP |
+| `Ctrl+S` | Save to the server in the built-in editor |
 
 App shortcuts use only keys that programs in a terminal never receive (`Ctrl+Shift` combinations,
 `Ctrl+Tab`, `Ctrl+,`), the same set as Windows Terminal, so `Ctrl+K` in nano, `Ctrl+B` in tmux or
@@ -407,6 +435,9 @@ The data folder holds:
 - `logs\` - session transcripts, when recording is on (Settings → SSH).
 - `lock.json` - only with an app password: the data key, sealed with the password and DPAPI.
 
+If Octerm cannot read your local data at startup, it pauses saving and sync. Check the file
+permissions or put back a working copy of `octerm.json`, then choose **Try again**.
+
 **App password** (Settings → Data & backup). Optional. When set, `octerm.json`, `sync.json` and
 the transcripts are encrypted with a random data key (ChaCha20-Poly1305). That key is sealed with
 one derived from the password (PBKDF2-HMAC-SHA256, 600 000 rounds) and then with DPAPI, so a
@@ -422,6 +453,11 @@ A backup (Settings → Data & backup) is one JSON file. Secrets are left out unl
 **Include secrets**, in which case they are written in plain text. Because DPAPI and the keychain
 tie secrets to one account on one computer, moving a data folder to another computer keeps servers
 but not their passwords and keys; use sync or a backup with secrets to move those.
+
+**Restore a backup** checks the file and shows item counts before you confirm. Octerm saves a
+protected copy of your current data in `octerm-before-restore.json` in the data folder. To undo
+the restore, select that file in **Restore a backup**. With sync on, changes and deletions also
+reach your other devices.
 
 The installer puts the program in `%LOCALAPPDATA%\Programs\Octerm` (or `Program Files` for an
 all-users install). Uninstalling removes the program but keeps the data folder, so a reinstall
@@ -443,6 +479,8 @@ src/
   hosts.rs         server list and server editor
   pages.rs         keys, tunnels, commands, fingerprints, history
   settings.rs      the settings page
+  update.rs        GitHub release checks and downloads
+  updateview.rs    update settings, progress and installation prompts
   dialogs.rs       confirmations, prompts, host key checks, command palette
   termview.rs      terminal tab;  term.rs  SSH and local (ConPTY) backends
   sftpview.rs      Files and SFTP tabs;  sftp.rs  the SFTP worker
@@ -462,6 +500,7 @@ src/
 cloud/             the sync worker (worker.js) and a Node server that runs it locally
 packaging/         Windows installer (Inno Setup) and packaging scripts for Windows, macOS and Linux
 assets/            app icon and fonts
+vendor/vt100/      terminal parser with Octerm's emoji width handling
 docs/brand/        logo artwork (SVG): lockups for dark and light, icon variants
 docs/screenshots/  README screenshots
 ```
@@ -476,5 +515,7 @@ docs/screenshots/  README screenshots
 Released under the <a href="LICENSE">MIT License</a>.
 <br />
 Fonts: <a href="https://github.com/rsms/inter">Inter</a>, SIL Open Font License 1.1; the wordmark is drawn from <a href="https://github.com/Outfitio/Outfit-Fonts">Outfit</a> (see <code>assets/fonts/LICENSES.txt</code>); Hack, MIT and Bitstream Vera licenses, through egui.
+<br />
+<a href="https://github.com/jdecked/twemoji/tree/v17.0.2">Twemoji</a> graphics by Twitter, Inc. and other contributors, licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.
 </sub>
 </div>

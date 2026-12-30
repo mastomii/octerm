@@ -33,9 +33,11 @@ fn row(ui: &mut Ui, pal: &Palette, title: &str, desc: &str, control: impl FnOnce
     ui.horizontal(|ui| {
         ui.set_min_height(40.0);
         ui.vertical(|ui| {
+            // Leave room for the widest control row (the three app-lock actions).
+            ui.set_max_width(ui.available_width() - 300.0);
             ui.label(egui::RichText::new(title).size(13.0).color(pal.text));
             if !desc.is_empty() {
-                ui.label(egui::RichText::new(desc).size(11.5).color(pal.faint));
+                ui.add(egui::Label::new(egui::RichText::new(desc).size(11.5).color(pal.faint)).wrap());
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
@@ -43,14 +45,8 @@ fn row(ui: &mut Ui, pal: &Palette, title: &str, desc: &str, control: impl FnOnce
 }
 
 impl App {
-    pub fn settings_page(&mut self, ui: &mut Ui) {
+    fn settings_nav(&mut self, ui: &mut Ui, nav: Rect) {
         let pal = self.pal.clone();
-        w::page_title(ui, &pal, "Settings", None, "");
-        ui.add_space(16.0);
-        let full = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
-        let nav = Rect::from_min_size(full.min, vec2(200.0, full.height()));
-        let content = Rect::from_min_max(pos2(nav.right() + 28.0, full.top()), full.max);
-
         let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(nav).layout(egui::Layout::top_down(egui::Align::Min)));
         let mut rects = Vec::new();
         for (i, (name, icon)) in SECTIONS.iter().enumerate() {
@@ -69,11 +65,30 @@ impl App {
             let y = motion::glide(ui.ctx(), egui::Id::new("set-ind"), r.center().y);
             nui.painter().rect_filled(Rect::from_center_size(pos2(r.left() + 1.5, y), vec2(3.0, 16.0)), 2.0, pal.accent);
         }
+    }
 
+    pub fn settings_page(&mut self, ui: &mut Ui) {
+        let compact = ui.available_width() < 880.0;
+        ui.horizontal(|ui| {
+            w::page_title(ui, &self.pal, "Settings", None, "");
+            if compact {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let options: Vec<_> = SECTIONS.iter().enumerate().map(|(i, (title, _))| (i, title.to_string())).collect();
+                    w::select(ui, "settings-section", &mut self.v.settings_section, &options, 190.0);
+                });
+            }
+        });
+        ui.add_space(16.0);
+        let mut content = Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
+        if !compact {
+            let nav = Rect::from_min_size(content.min, vec2(200.0, content.height()));
+            self.settings_nav(ui, nav);
+            content.min.x = nav.right() + 28.0;
+        }
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(egui::Layout::top_down(egui::Align::Min)));
         let before = self.db.settings.clone();
         egui::ScrollArea::vertical().id_salt(("settings", self.v.settings_section)).auto_shrink([false, false]).show(&mut cui, |ui| {
-            ui.set_max_width(760.0);
+            ui.set_max_width(ui.available_width().min(760.0));
             match self.v.settings_section {
                 0 => self.settings_appearance(ui),
                 1 => self.settings_terminal(ui),
@@ -164,10 +179,10 @@ impl App {
                 ui.label(egui::RichText::new(format!("{:.2}", s.line_height)).size(12.5).color(pal.dim));
             });
             row(ui, &pal, "Bright bold text", "Show bold text in the bright colour variant", |ui| {
-                w::switch(ui, &pal, &mut s.brighten_bold_text);
+                w::switch(ui, &pal, &mut s.brighten_bold_text, "Bright bold text");
             });
             row(ui, &pal, "Highlight keywords", "Colour words like error, warning and ok", |ui| {
-                w::switch(ui, &pal, &mut s.keywords_highlighting);
+                w::switch(ui, &pal, &mut s.keywords_highlighting, "Highlight keywords");
             });
             ui.add_space(8.0);
             // Preview.
@@ -207,23 +222,23 @@ impl App {
                 }
             });
             row(ui, &pal, "Blink", "", |ui| {
-                w::switch(ui, &pal, &mut s.cursor_blink);
+                w::switch(ui, &pal, &mut s.cursor_blink, "Blink");
             });
         });
         let shells = self.shells.clone();
         group(ui, &pal, "Behaviour", |ui| {
             let s = &mut self.db.settings;
             row(ui, &pal, "Copy on select", "Selected text goes straight to the clipboard", |ui| {
-                w::switch(ui, &pal, &mut s.copy_on_select);
+                w::switch(ui, &pal, &mut s.copy_on_select, "Copy on select");
             });
             row(ui, &pal, "Right click pastes", "Instead of opening the context menu (copies when text is selected)", |ui| {
-                w::switch(ui, &pal, &mut s.right_click_to_paste);
+                w::switch(ui, &pal, &mut s.right_click_to_paste, "Right click pastes");
             });
             row(ui, &pal, "Alt acts as Meta", "Alt+key sends Esc+key, for Emacs and readline", |ui| {
-                w::switch(ui, &pal, &mut s.option_is_meta);
+                w::switch(ui, &pal, &mut s.option_is_meta, "Alt acts as Meta");
             });
             row(ui, &pal, "Visual bell", "Flash the terminal when a program rings the bell", |ui| {
-                w::switch(ui, &pal, &mut s.visual_bell);
+                w::switch(ui, &pal, &mut s.visual_bell, "Visual bell");
             });
             row(ui, &pal, "Scrollback", "Lines kept per session", |ui| {
                 let mut v = s.scrollback.to_string();
@@ -265,22 +280,22 @@ impl App {
         group(ui, &pal, "Security", |ui| {
             let s = &mut self.db.settings;
             row(ui, &pal, "Post-quantum key exchange", "Prefer ML-KEM and sntrup761 hybrids when the server offers them", |ui| {
-                w::switch(ui, &pal, &mut s.pqc_kex_enabled);
+                w::switch(ui, &pal, &mut s.pqc_kex_enabled, "Post-quantum key exchange");
             });
         });
         group(ui, &pal, "Sessions", |ui| {
             let s = &mut self.db.settings;
             row(ui, &pal, "Detect the operating system", "Run a harmless command after login to label servers", |ui| {
-                w::switch(ui, &pal, &mut s.detect_os);
+                w::switch(ui, &pal, &mut s.detect_os, "Detect the operating system");
             });
             row(ui, &pal, "Record sessions", "Keep transcripts on this computer for History", |ui| {
-                w::switch(ui, &pal, &mut s.session_logs);
+                w::switch(ui, &pal, &mut s.session_logs, "Record sessions");
             });
             row(ui, &pal, "Keep an access log", "Note which server was opened, when, and from which address; shared with your synced devices", |ui| {
-                w::switch(ui, &pal, &mut s.access_log);
+                w::switch(ui, &pal, &mut s.access_log, "Keep an access log");
             });
             row(ui, &pal, "Confirm before closing", "Ask before closing a live session", |ui| {
-                w::switch(ui, &pal, &mut s.confirm_close);
+                w::switch(ui, &pal, &mut s.confirm_close, "Confirm before closing");
             });
         });
     }
@@ -350,7 +365,7 @@ impl App {
         let mut restore = false;
         group(ui, &pal, "Backup", |ui| {
             row(ui, &pal, "Include secrets", "Passwords and private keys are written in plain text: keep such a file safe", |ui| {
-                w::switch(ui, &pal, &mut self.v.backup_secrets);
+                w::switch(ui, &pal, &mut self.v.backup_secrets, "Include secrets");
             });
             row(ui, &pal, "Export a backup", "Everything Octerm keeps, as one JSON file", |ui| {
                 export = w::secondary(ui, &pal, Some(Icon::Download), "Export…").clicked();
@@ -370,7 +385,17 @@ impl App {
         }
         if restore {
             if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                self.v.confirm = Some(Confirm::new("Restore this backup?", "The servers, keys, commands and settings in the backup replace everything currently saved.", "Restore", ConfirmAction::RestoreBackup(p)));
+                match crate::store::read_backup(&p) {
+                    Ok(db) => {
+                        let mut text = format!("{} servers, {} groups, {} keys, {} commands and {} tunnels. This replaces all current data and settings. A copy will be kept in octerm-before-restore.json.",
+                            db.hosts.len(), db.groups.len(), db.keys.len(), db.snippets.len(), db.port_forwards.len());
+                        if self.sync.state.is_some() {
+                            text.push_str(" Changes and deletions will sync to your other devices.");
+                        }
+                        self.v.confirm = Some(Confirm::new("Restore this backup?", &text, "Restore", ConfirmAction::RestoreBackup(Box::new(db))));
+                    }
+                    Err(e) => self.toast(e, ToastKind::Error),
+                }
             }
         }
     }
@@ -387,6 +412,7 @@ impl App {
             });
         });
         ui.add_space(22.0);
+        group(ui, &pal, "Updates", |ui| self.updates.settings(ui, &pal, &mut self.db.settings));
         group(ui, &pal, "Keyboard shortcuts", |ui| {
             let list = [
                 ("Ctrl Shift P", "Quick connect and command palette"),

@@ -23,7 +23,7 @@ pub enum ConfirmAction {
     DeleteKnown(String),
     DeleteLog(String),
     ClearLogs,
-    RestoreBackup(std::path::PathBuf),
+    RestoreBackup(Box<crate::model::Db>),
     RemoveDevice(String),
     NewRecoveryKey,
     DiscardEdits(EditorKind),
@@ -210,8 +210,9 @@ impl App {
                     if can_remember {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            w::switch(ui, &pal, &mut a.remember);
-                            ui.label(egui::RichText::new(if matches!(kind, SecretKind::Passphrase(_)) { "Remember the passphrase" } else { "Remember the password" }).size(12.5).color(pal.dim));
+                            let label = if matches!(kind, SecretKind::Passphrase(_)) { "Remember the passphrase" } else { "Remember the password" };
+                            w::switch(ui, &pal, &mut a.remember, label);
+                            ui.label(egui::RichText::new(label).size(12.5).color(pal.dim));
                         });
                     }
                     ui.add_space(18.0);
@@ -401,14 +402,21 @@ impl App {
                 self.db.logs.retain(|l| l.ended == 0);
                 self.v.log_view = None;
             }
-            ConfirmAction::RestoreBackup(path) => match crate::store::read_backup(&path) {
-                Ok(db) => {
-                    self.forwards.stop_all();
-                    self.db = db;
-                    self.toast("Backup restored.", ToastKind::Success);
+            ConfirmAction::RestoreBackup(db) => {
+                if self.demo || self.lock.booting {
+                    return;
                 }
-                Err(e) => self.toast(e, ToastKind::Error),
-            },
+                if let Err(e) = crate::store::restore(&self.db, &db) {
+                    self.toast(e, ToastKind::Error);
+                    return;
+                }
+                self.forwards.stop_all();
+                self.db = *db;
+                self.local_saved();
+                self.sync_after_save(ctx.input(|i| i.time));
+                self.toast("Backup restored.", ToastKind::Success);
+                return;
+            }
         }
         self.mark_dirty();
     }
@@ -444,11 +452,7 @@ impl App {
             let label = h.display_label();
             let hay = format!("{} {} {} {}", label, h.address, h.username, h.tags.join(" "));
             if matches(&hay) {
-                v.push(PItem { icon: Icon::Server, title: label.clone(), sub: h.endpoint(), group: "Servers", act: PAction::Connect(h.id.clone()) });
-                if !q.is_empty() {
-                    v.push(PItem { icon: Icon::Folder, title: format!("Files: {}", label), sub: h.endpoint(), group: "Servers", act: PAction::Files(h.id.clone()) });
-                    v.push(PItem { icon: Icon::Folder, title: format!("SFTP: {}", label), sub: h.endpoint(), group: "Servers", act: PAction::Sftp(h.id.clone()) });
-                }
+                v.push(PItem { icon: Icon::Server, title: label, sub: h.endpoint(), group: "Servers", act: PAction::Connect(h.id.clone()) });
             }
         }
         for (id, label) in self.shells.iter() {
@@ -531,7 +535,8 @@ impl App {
                                 ui.label(egui::RichText::new(it.group.to_uppercase()).font(theme::semibold(10.5)).color(pal.faint));
                             });
                         }
-                        let (r, resp) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
+                        let host = matches!(it.act, PAction::Connect(_));
+                        let (r, resp) = ui.allocate_exact_size(vec2(width, if host { 48.0 } else { 40.0 }), Sense::click());
                         let r = r.shrink2(vec2(8.0, 1.0));
                         let on = i == sel;
                         if on {
@@ -543,21 +548,39 @@ impl App {
                         let ir = Rect::from_center_size(pos2(r.left() + 22.0, r.center().y), vec2(26.0, 26.0));
                         ui.painter().rect_filled(ir, 7.0, if on { pal.accent_soft } else { pal.control });
                         icons::paint(ui.painter(), ir.shrink(6.0), it.icon, if on { pal.accent } else { pal.dim });
-                        ui.painter().text(pos2(r.left() + 46.0, r.center().y), Align2::LEFT_CENTER, &it.title, egui::FontId::proportional(13.5), pal.text);
-                        if !it.sub.is_empty() {
-                            ui.painter().text(pos2(r.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, &it.sub, egui::FontId::proportional(12.0), pal.faint);
-                        }
                         if resp.clicked() {
                             chosen = Some(it.act.clone());
                         }
-                        if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                        if let PAction::Connect(id) = &it.act {
+                            let buttons = r.shrink2(vec2(10.0, 0.0));
+                            let mut actions = ui.new_child(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                            if w::button_sized(&mut actions, &pal, w::Kind::Secondary, None, "SFTP", 28.0).clicked() {
+                                chosen = Some(PAction::Sftp(id.clone()));
+                            }
+                            if w::button_sized(&mut actions, &pal, w::Kind::Secondary, None, "Files", 28.0).clicked() {
+                                chosen = Some(PAction::Files(id.clone()));
+                            }
+                            let p = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(actions.min_rect().left() - 10.0, r.bottom())));
+                            p.text(pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER, &it.title, egui::FontId::proportional(13.5), pal.text);
+                            p.text(pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER, &it.sub, egui::FontId::proportional(12.0), pal.dim);
+                        } else {
+                            ui.painter().text(pos2(r.left() + 46.0, r.center().y), Align2::LEFT_CENTER, &it.title, egui::FontId::proportional(13.5), pal.text);
+                            if !it.sub.is_empty() {
+                                ui.painter().text(pos2(r.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, &it.sub, egui::FontId::proportional(12.0), pal.faint);
+                            }
+                        }
+                        if resp.contains_pointer() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                             sel = i;
                         }
                     }
                     if items.is_empty() {
                         ui.add_space(10.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("No matches. Type user@host:port to connect directly.").size(12.5).color(pal.faint));
+                            ui.label(egui::RichText::new("No results for this search").size(12.5).color(pal.dim));
+                            if w::secondary(ui, &pal, Some(Icon::Close), "Clear search").clicked() {
+                                query.clear();
+                                sel = 0;
+                            }
                         });
                         ui.add_space(10.0);
                     }
@@ -565,7 +588,15 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    for (k, d) in [("↑↓", "navigate"), ("Enter", "open"), ("Esc", "close")] {
+                    let hints: &[(&str, &str)] = if items.is_empty() {
+                        &[("Esc", "close")]
+                    } else if matches!(items.get(sel).map(|it| &it.act), Some(PAction::Connect(_))) {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        &[("↑↓", "navigate"), ("Enter", "Terminal"), ("Shift+Enter", "Files"), ("Ctrl+Enter", "SFTP"), ("Esc", "close")]
+                    } else {
+                        &[("↑↓", "navigate"), ("Enter", "open"), ("Esc", "close")]
+                    };
+                    for &(k, d) in hints {
                         w::kbd(ui, &pal, k);
                         ui.label(egui::RichText::new(d).size(11.5).color(pal.faint));
                         ui.add_space(8.0);
@@ -575,7 +606,12 @@ impl App {
             });
         });
         if enter && n > 0 {
-            chosen = Some(items[sel].act.clone());
+            let mods = ctx.input(|i| i.modifiers);
+            chosen = Some(match &items[sel].act {
+                PAction::Connect(id) if mods.ctrl => PAction::Sftp(id.clone()),
+                PAction::Connect(id) if mods.shift => PAction::Files(id.clone()),
+                action => action.clone(),
+            });
         }
         if let Some(p) = self.v.palette.as_mut() {
             p.query = query;

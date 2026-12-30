@@ -232,6 +232,11 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn setstat(&mut self, id: u32, _path: String, _a: FileAttributes) -> Result<Status, StatusCode> {
+        #[cfg(unix)]
+        if let Some(mode) = _a.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.local(&_path), std::fs::Permissions::from_mode(mode)).map_err(io_code)?;
+        }
         Ok(Fs::ok(id))
     }
 
@@ -267,6 +272,7 @@ impl russh_sftp::server::Handler for Fs {
             .write(flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND))
             .append(flags.contains(OpenFlags::APPEND))
             .create(flags.contains(OpenFlags::CREATE))
+            .create_new(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE))
             .truncate(flags.contains(OpenFlags::TRUNCATE))
             .open(self.local(&filename))
             .map_err(io_code)?;
@@ -276,6 +282,9 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Result<Data, StatusCode> {
+        if offset > 0 && self.root.join("fail-read").exists() {
+            return Err(StatusCode::Failure);
+        }
         let f = self.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
         f.seek(SeekFrom::Start(offset)).map_err(io_code)?;
         let mut buf = vec![0u8; len as usize];
@@ -316,6 +325,10 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn rename(&mut self, id: u32, a: String, b: String) -> Result<Status, StatusCode> {
+        // SFTP v3 rejects an existing destination. Optionally fail the second rename too.
+        if self.local(&b).exists() || (a.ends_with(".part") && self.root.join("fail-publish").exists()) {
+            return Err(StatusCode::Failure);
+        }
         std::fs::rename(self.local(&a), self.local(&b)).map_err(io_code)?;
         Ok(Fs::ok(id))
     }
@@ -421,6 +434,22 @@ fn ssh_end_to_end() {
     let err = conn::runtime().block_on(conn::connect(&target(port, "wrong", None), &ask, None, &|_| {})).err().expect("must fail");
     assert!(!err.is_empty());
 
+    // Closing a connecting tab cancels authentication before a startup command can run.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ask = Asker::new(tx, egui::Context::default());
+    let opts = crate::term::SshOpts { cols: 100, rows: 30, term: String::new(), env: vec![], startup: "echo startup".into(), detect_os: false };
+    let be = crate::term::spawn_ssh(target(port, "wrong", None), ask, opts, egui::Context::default());
+    let key = rx.recv_timeout(Duration::from_secs(10)).expect("host key prompt");
+    assert!(matches!(key.ask, Ask::HostKey { .. }));
+    assert!(key.reply.send(Answer::Yes).is_ok());
+    let mut password = rx.recv_timeout(Duration::from_secs(10)).expect("password prompt");
+    assert!(matches!(password.ask, Ask::Secret { .. }));
+    be.send(crate::term::Cmd::Resize(120, 40));
+    drop(be);
+    conn::runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), password.reply.closed()).await.expect("cancel must dismiss the pending password prompt");
+    });
+
     // 3. An interactive terminal session: banner, echo, resize, exit code.
     let (ask, _) = asker(vec![]);
     let opts = crate::term::SshOpts { cols: 100, rows: 30, term: "xterm-256color".into(), env: vec![], startup: String::new(), detect_os: true };
@@ -503,6 +532,13 @@ fn sftp_round_trip(port: u16, root: &Path) {
     let first = listing(&w, "/");
     assert!(first.iter().any(|e| e.name == "docs" && e.is_dir), "home listing");
 
+    w.send(Cmd::Touch("/docs/new.txt".into()));
+    assert!(listing(&w, "/docs").iter().any(|e| e.name == "new.txt" && e.size == 0));
+    w.send(Cmd::Touch("/docs/readme.txt".into()));
+    let ev = wait_for(&w.rx, 10, |e| matches!(e, Event::TouchFailed { .. } | Event::Info(_) | Event::Error(_)));
+    assert!(matches!(ev.last(), Some(Event::TouchFailed { path, .. }) if path == "/docs/readme.txt"));
+    assert_eq!(std::fs::read_to_string(root.join("docs/readme.txt")).unwrap(), "hello from the server\n");
+
     w.send(Cmd::Mkdir("/up".into()));
     let l = listing(&w, "/");
     assert!(l.iter().any(|e| e.name == "up" && e.is_dir));
@@ -529,7 +565,15 @@ fn sftp_round_trip(port: u16, root: &Path) {
         Some(Event::Error(e)) => panic!("read text: {}", e),
         _ => unreachable!(),
     }
+    std::fs::write(root.join("fail-publish"), b"").unwrap();
     w.send(Cmd::WriteText("/docs/readme.txt".into(), "edited\n".into()));
+    let failed = wait_for(&w.rx, 10, |e| matches!(e, Event::TextSaved { .. }));
+    assert!(matches!(failed.last(), Some(Event::TextSaved { result: Err(_), .. })));
+    assert_eq!(std::fs::read_to_string(root.join("docs/readme.txt")).unwrap(), "hello from the server\n");
+    std::fs::remove_file(root.join("fail-publish")).unwrap();
+    w.send(Cmd::WriteText("/docs/readme.txt".into(), "edited\n".into()));
+    let saved = wait_for(&w.rx, 10, |e| matches!(e, Event::TextSaved { .. }));
+    assert!(matches!(saved.last(), Some(Event::TextSaved { path, result: Ok(text) }) if path == "/docs/readme.txt" && text == "edited\n"));
     listing(&w, "/docs");
     assert_eq!(std::fs::read_to_string(root.join("docs/readme.txt")).unwrap(), "edited\n");
 
@@ -550,6 +594,60 @@ fn sftp_round_trip(port: u16, root: &Path) {
     }
     assert_eq!(std::fs::read(dl.join("big.bin")).unwrap(), big, "downloaded bytes match");
     assert_eq!(std::fs::read_to_string(dl.join("tree/inner/a.txt")).unwrap(), "nested");
+
+    let remote = root.join("up/big.bin");
+    let downloaded = dl.join("big.bin");
+    std::fs::write(&remote, b"previous upload").unwrap();
+    std::fs::write(&downloaded, b"previous download").unwrap();
+    #[cfg(unix)]
+    for p in [&remote, &downloaded] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let transfer = |job, upload, cancel, success| {
+        if upload {
+            w.send(Cmd::Upload { job, items: vec![local.join("big.bin")], remote_dir: "/up".into() });
+        } else {
+            let items = listing_of(&w, "/up", &listing).into_iter().filter(|e| e.name == "big.bin").collect();
+            w.send(Cmd::Download { job, items, local_dir: dl.clone() });
+        }
+        if cancel {
+            w.send(Cmd::Cancel(job));
+        }
+        let events = wait_for(&w.rx, 20, |e| matches!(e, Event::JobDone { job: id, .. } if *id == job));
+        if let Some(Event::JobDone { ok, msg, .. }) = events.last() {
+            assert_eq!(*ok, success, "job {job}: {msg}");
+            if cancel {
+                assert_eq!(msg, "Cancelled");
+            }
+        }
+        if upload {
+            listing(&w, "/up");
+        }
+        let dir = if upload { root.join("up") } else { dl.clone() };
+        assert!(!std::fs::read_dir(dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".octerm-")));
+    };
+    transfer(3, true, true, false);
+    assert_eq!(std::fs::read(&remote).unwrap(), b"previous upload");
+    std::fs::write(root.join("fail-publish"), b"").unwrap();
+    transfer(4, true, false, false);
+    assert_eq!(std::fs::read(&remote).unwrap(), b"previous upload");
+    std::fs::remove_file(root.join("fail-publish")).unwrap();
+    transfer(5, true, false, true);
+    assert_eq!(std::fs::read(&remote).unwrap(), big);
+    transfer(6, false, true, false);
+    assert_eq!(std::fs::read(&downloaded).unwrap(), b"previous download");
+    std::fs::write(root.join("fail-read"), b"").unwrap();
+    transfer(7, false, false, false);
+    assert_eq!(std::fs::read(&downloaded).unwrap(), b"previous download");
+    std::fs::remove_file(root.join("fail-read")).unwrap();
+    transfer(8, false, false, true);
+    assert_eq!(std::fs::read(&downloaded).unwrap(), big);
+    #[cfg(unix)]
+    for p in [&remote, &downloaded] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o640);
+    }
 
     let all = listing_of(&w, "/", &listing);
     let up_entry: Vec<_> = all.into_iter().filter(|e| e.name == "up").collect();

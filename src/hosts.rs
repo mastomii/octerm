@@ -104,11 +104,33 @@ impl App {
 
     pub fn hosts_page(&mut self, ui: &mut Ui) {
         let pal = self.pal.clone();
+        let empty = self.db.hosts.is_empty() && self.db.groups.is_empty();
+        if empty {
+            self.v.group = None;
+            self.v.host_search.clear();
+        }
+        let q = self.v.host_search.trim().to_lowercase();
+        let groups: Vec<Group> = if q.is_empty() { self.db.groups.iter().filter(|g| g.parent == self.v.group).cloned().collect() } else { self.db.groups.iter().filter(|g| g.name.to_lowercase().contains(&q)).cloned().collect() };
+        let hosts: Vec<Host> = self
+            .db
+            .sorted_hosts()
+            .into_iter()
+            .filter(|h| {
+                if q.is_empty() {
+                    h.group == self.v.group
+                } else {
+                    let hay = format!("{} {} {} {} {} {}", h.display_label(), h.address, h.username, h.tags.join(" "), h.os, self.db.group_name(&h.group)).to_lowercase();
+                    q.split_whitespace().all(|t| hay.contains(t))
+                }
+            })
+            .cloned()
+            .collect();
+
         // Header.
         ui.horizontal(|ui| {
-            w::page_title(ui, &pal, "Servers", Some(self.db.hosts.len()), "");
+            w::page_title(ui, &pal, "Servers", Some(hosts.len()), "");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::primary(ui, &pal, Some(Icon::Plus), "New server").clicked() {
+                if !empty && w::primary(ui, &pal, Some(Icon::Plus), "New server").clicked() {
                     self.new_host();
                 }
                 if w::secondary(ui, &pal, Some(Icon::FolderPlus), "New group").clicked() {
@@ -126,9 +148,19 @@ impl App {
         });
         ui.add_space(14.0);
 
+        if empty {
+            ui.add_space(40.0);
+            if w::empty_state(ui, &pal, Icon::Server, "No saved servers", "", Some(("New server", Icon::Plus))) {
+                self.new_host();
+            }
+            return;
+        }
+
         // Toolbar: search, sort, view.
         ui.horizontal(|ui| {
-            w::search_field(ui, &pal, &mut self.v.host_search, "Search servers, addresses, tags", 340.0, "host-search");
+            if w::search_field(ui, &pal, &mut self.v.host_search, "Search servers, addresses, tags", 340.0, "host-search").changed() {
+                ui.ctx().request_discard("refresh server count and results");
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let view = if self.db.settings.hosts_view == "list" { 1 } else { 0 };
                 if let Some(v) = w::icon_segmented(ui, &pal, "hosts-view", &[(Icon::Grid, "Grid"), (Icon::List, "List")], view) {
@@ -148,7 +180,6 @@ impl App {
         });
         ui.add_space(14.0);
 
-        let q = self.v.host_search.trim().to_lowercase();
         // Breadcrumb for the current group.
         if q.is_empty() {
             if let Some(gid) = self.v.group.clone() {
@@ -179,36 +210,6 @@ impl App {
             }
         }
 
-        let groups: Vec<Group> = if q.is_empty() { self.db.groups.iter().filter(|g| g.parent == self.v.group).cloned().collect() } else { self.db.groups.iter().filter(|g| g.name.to_lowercase().contains(&q)).cloned().collect() };
-        let hosts: Vec<Host> = self
-            .db
-            .sorted_hosts()
-            .into_iter()
-            .filter(|h| {
-                if q.is_empty() {
-                    h.group == self.v.group
-                } else {
-                    let hay = format!("{} {} {} {} {} {}", h.display_label(), h.address, h.username, h.tags.join(" "), h.os, self.db.group_name(&h.group)).to_lowercase();
-                    q.split_whitespace().all(|t| hay.contains(t))
-                }
-            })
-            .cloned()
-            .collect();
-
-        if self.db.hosts.is_empty() && self.db.groups.is_empty() {
-            ui.add_space(40.0);
-            if w::empty_state(ui, &pal, Icon::Server, "Nothing saved yet", "Add a server to connect with one click. Passwords and keys are sealed before they touch the disk.", Some(("Add your first server", Icon::Plus))) {
-                self.new_host();
-            }
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| {
-                if w::link(ui, &pal, "or import servers from ~/.ssh/config").clicked() {
-                    self.open_ssh_import();
-                }
-            });
-            return;
-        }
-
         let list = self.db.settings.hosts_view == "list";
         egui::ScrollArea::vertical().id_salt("hosts-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(2.0);
@@ -228,8 +229,9 @@ impl App {
                 }
             } else if groups.is_empty() {
                 ui.add_space(30.0);
-                let (title, text) = if q.is_empty() { ("This group is empty", "Create a server here, or move servers into the group from their editor.") } else { ("No servers match", "Try a part of the name, address, user or a tag.") };
-                if w::empty_state(ui, &pal, if q.is_empty() { Icon::Folder } else { Icon::Search }, title, text, if q.is_empty() { Some(("New server", Icon::Plus)) } else { None }) {
+                if !q.is_empty() {
+                    w::no_matches(ui, &pal, &mut self.v.host_search);
+                } else if w::empty_state(ui, &pal, Icon::Folder, "This group is empty", "Create a server here, or move servers into the group from their editor.", Some(("New server", Icon::Plus))) {
                     self.new_host();
                 }
             }

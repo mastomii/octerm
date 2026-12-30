@@ -11,6 +11,17 @@ pub const CONTROL_H: f32 = 32.0;
 pub const WINDOW_ROUNDING: f32 = 12.0;
 pub const BADGE_H: f32 = 20.0;
 
+pub fn focus_ring(ui: &Ui, pal: &Palette, resp: &Response) {
+    if resp.enabled() && resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(2.0), 7.0, Stroke::new(1.5, pal.accent), StrokeKind::Outside);
+    }
+}
+
+fn button_info(ui: &Ui, pal: &Palette, resp: &Response, label: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), label));
+    focus_ring(ui, pal, resp);
+}
+
 // --- window chrome ---------------------------------------------------------------------
 
 pub fn is_maximized(ctx: &egui::Context) -> bool {
@@ -51,6 +62,7 @@ pub fn window_buttons(ui: &mut Ui, pal: &Palette) {
         (rect, r, t)
     };
     let (rect, r, t) = button(ui, true);
+    button_info(ui, pal, &r, "Close");
     let c = rect.center();
     let st = Stroke::new(1.2, motion::mix(pal.dim, Color32::WHITE, t));
     ui.painter().line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], st);
@@ -59,6 +71,7 @@ pub fn window_buttons(ui: &mut Ui, pal: &Palette) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
     let (rect, r, t) = button(ui, false);
+    button_info(ui, pal, &r, if max { "Restore" } else { "Maximize" });
     let c = rect.center();
     let st = Stroke::new(1.2, motion::mix(pal.dim, pal.text, t));
     if max {
@@ -72,6 +85,7 @@ pub fn window_buttons(ui: &mut Ui, pal: &Palette) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
     let (rect, r, t) = button(ui, false);
+    button_info(ui, pal, &r, "Minimize");
     let c = rect.center();
     let st = Stroke::new(1.2, motion::mix(pal.dim, pal.text, t));
     ui.painter().line_segment([c + vec2(-4.5, 0.0), c + vec2(4.5, 0.0)], st);
@@ -187,7 +201,7 @@ pub fn button_sized(ui: &mut Ui, pal: &Palette, kind: Kind, icon: Option<Icon>, 
     let hot = if enabled { motion::hover(ui, &resp) } else { 0.0 };
     let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
     let (fill, hot_fill, stroke, fg) = match kind {
-        Kind::Primary => (pal.accent, motion::mix(pal.accent, Color32::WHITE, if pal.dark { 0.14 } else { 0.1 }), Stroke::NONE, pal.on_accent),
+        Kind::Primary => (pal.accent, motion::mix(pal.accent, if pal.dark { Color32::WHITE } else { Color32::BLACK }, if pal.dark { 0.14 } else { 0.1 }), Stroke::NONE, pal.on_accent),
         Kind::Secondary => (pal.control, pal.hover, Stroke::new(1.0, pal.border), pal.text),
         Kind::Ghost => (Color32::TRANSPARENT, pal.hover, Stroke::NONE, motion::mix(pal.dim, pal.text, hot)),
         Kind::Danger => (pal.red.gamma_multiply(0.12), pal.red.gamma_multiply(0.22), Stroke::new(1.0, pal.red.gamma_multiply(0.35)), pal.red),
@@ -206,6 +220,7 @@ pub fn button_sized(ui: &mut Ui, pal: &Palette, kind: Kind, icon: Option<Icon>, 
     if !label.is_empty() {
         p.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
     }
+    button_info(ui, pal, &resp, label);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -237,6 +252,7 @@ pub fn icon_button(ui: &mut Ui, pal: &Palette, icon: Icon, tip: &str) -> Respons
     ui.painter().rect(rect, 8.0, motion::mix(pal.control, pal.hover, t), Stroke::new(1.0, pal.border), StrokeKind::Inside);
     let col = if enabled { motion::mix(pal.dim, pal.text, t) } else { pal.faint };
     icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, col);
+    button_info(ui, pal, &resp, tip);
     let r = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
     if enabled {
         r.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -258,6 +274,7 @@ pub fn small_icon_sized(ui: &mut Ui, pal: &Palette, icon: Icon, tip: &str, size:
     let col = if enabled { motion::mix(pal.dim, pal.text, t) } else { pal.faint.gamma_multiply(0.6) };
     let is = (size * 0.58).round();
     icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(is, is)), icon, col);
+    button_info(ui, pal, &resp, tip);
     let r = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
     if enabled {
         r.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -269,6 +286,7 @@ pub fn small_icon_sized(ui: &mut Ui, pal: &Palette, icon: Icon, tip: &str, size:
 /// Text-only action in accent colour.
 pub fn link(ui: &mut Ui, pal: &Palette, label: &str) -> Response {
     let r = ui.add(egui::Label::new(RichText::new(label).color(pal.accent).size(13.0)).sense(Sense::click()));
+    focus_ring(ui, pal, &r);
     if r.hovered() {
         let rect = r.rect;
         ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, pal.accent.gamma_multiply(0.6)));
@@ -308,22 +326,25 @@ pub fn password_field(ui: &mut Ui, pal: &Palette, text: &mut String, hint: &str,
 
 /// A search box: magnifier inside the field on the left.
 pub fn search_field(ui: &mut Ui, pal: &Palette, text: &mut String, hint: &str, width: f32, id: &str) -> Response {
-    let r = ui.add(
+    let mut r = ui.add(
         egui::TextEdit::singleline(text)
             .id(Id::new(("search", id)))
             .hint_text(hint)
-            .margin(egui::Margin { left: 32, right: 10, top: 7, bottom: 7 })
+            .margin(egui::Margin { left: 32, right: 32, top: 7, bottom: 7 })
             .desired_width(width),
     );
     let ir = Rect::from_center_size(pos2(r.rect.left() + 17.0, r.rect.center().y), vec2(14.0, 14.0));
     icons::paint(ui.painter(), ir, Icon::Search, pal.faint);
     if !text.is_empty() {
-        let cr = Rect::from_center_size(pos2(r.rect.right() - 15.0, r.rect.center().y), vec2(18.0, 18.0));
+        let cr = Rect::from_center_size(pos2(r.rect.right() - 16.0, r.rect.center().y), vec2(24.0, 24.0));
         let c = ui.interact(cr, Id::new(("search-clear", id)), Sense::click());
+        button_info(ui, pal, &c, "Clear search");
         ui.painter().rect_filled(cr, 5.0, pal.hover.gamma_multiply(motion::hover(ui, &c)));
-        icons::paint(ui.painter(), cr.shrink(4.0), Icon::Close, pal.dim);
+        icons::paint(ui.painter(), cr.shrink(6.0), Icon::Close, pal.dim);
         if c.clicked() {
             text.clear();
+            r.mark_changed();
+            r.request_focus();
         }
     }
     r
@@ -387,7 +408,7 @@ pub fn slider(ui: &mut Ui, pal: &Palette, value: &mut f32, min: f32, max: f32, s
 }
 
 /// A pill switch. Returns the response; `on` flips when clicked.
-pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
+pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool, label: &str) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -399,7 +420,30 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
     ui.painter().rect_filled(rect, 10.0, motion::mix(off_fill, pal.accent, t));
     let x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
     ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, if pal.dark { motion::mix(pal.dim, Color32::WHITE, t) } else { Color32::WHITE });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, resp.enabled(), *on, label));
+    focus_ring(ui, pal, &resp);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[test]
+fn focused_switch_reports_keyboard_change() {
+    let ctx = egui::Context::default();
+    let mut on = false;
+    let pal = Palette::dark();
+    let mut first = ctx.run_ui(egui::RawInput::default(), |ui| {
+        switch(ui, &pal, &mut on, "Visual bell").request_focus();
+    });
+    first.textures_delta.clear();
+    let press = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let mut second = ctx.run_ui(egui::RawInput { events: vec![press], ..Default::default() }, |ui| {
+        switch(ui, &pal, &mut on, "Visual bell");
+    });
+    second.textures_delta.clear();
+    assert!(on);
+    assert!(second.platform_output.events.iter().any(|event| {
+        let info = event.widget_info();
+        info.role == egui::Role::Switch && info.label.as_deref() == Some("Visual bell") && info.selected == Some(true)
+    }));
 }
 
 /// A settings-style row: title and description on the left, a switch on the right.
@@ -414,7 +458,7 @@ pub fn switch_row(ui: &mut Ui, pal: &Palette, title: &str, desc: &str, on: &mut 
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if switch(ui, pal, on).clicked() {
+            if switch(ui, pal, on, title).clicked() {
                 changed = true;
             }
         });
@@ -451,6 +495,8 @@ pub fn segmented(ui: &mut Ui, pal: &Palette, id: &str, labels: &[&str], selected
     for (i, (g, seg)) in galleys.into_iter().zip(segs).enumerate() {
         let r = ui.interact(seg, gid.with(i), Sense::click());
         let on = i == selected;
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, r.enabled(), on, labels[i]));
+        focus_ring(ui, pal, &r);
         let hot = if on { 0.0 } else { motion::hover(ui, &r) };
         let color = if on { pal.text } else { motion::mix(pal.dim, pal.text, hot) };
         ui.painter().galley(seg.center() - g.size() / 2.0, g, color);
@@ -482,6 +528,8 @@ pub fn icon_segmented(ui: &mut Ui, pal: &Palette, id: &str, items: &[(Icon, &str
     for (i, (ic, tip)) in items.iter().enumerate() {
         let r = ui.interact(seg(i), gid.with(i), Sense::click()).on_hover_text(*tip);
         let on = i == selected;
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, r.enabled(), on, *tip));
+        focus_ring(ui, pal, &r);
         let hot = motion::hover(ui, &r);
         let col = if on { pal.text } else { motion::mix(pal.faint, pal.text, hot) };
         icons::paint(ui.painter(), Rect::from_center_size(seg(i).center(), vec2(15.0, 15.0)), *ic, col);
@@ -727,8 +775,10 @@ pub fn empty_state(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, text: &s
         icons::paint(ui.painter(), rect.shrink(16.0), icon, pal.accent);
         ui.add_space(12.0);
         ui.label(RichText::new(title).font(theme::semibold(16.0)).color(pal.text));
-        ui.add_space(2.0);
-        ui.label(RichText::new(text).size(13.0).color(pal.dim));
+        if !text.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(text).size(13.0).color(pal.dim));
+        }
         if let Some((label, ic)) = action {
             ui.add_space(12.0);
             if primary(ui, pal, Some(ic), label).clicked() {
@@ -739,10 +789,17 @@ pub fn empty_state(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, text: &s
     clicked
 }
 
+pub fn no_matches(ui: &mut Ui, pal: &Palette, query: &mut String) {
+    if empty_state(ui, pal, Icon::Search, "No results for this search", "", Some(("Clear search", Icon::Close))) {
+        query.clear();
+    }
+}
+
 // --- overlays --------------------------------------------------------------------------
 
 /// A centred modal over a dimmed backdrop. Returns (content result, backdrop clicked).
 pub fn modal<R>(ctx: &egui::Context, pal: &Palette, id: &str, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("overlay-open"), true));
     let t = motion::ease_out(motion::since_shown(ctx, Id::new(("modal", id))) / motion::SLOW);
     let backdrop = egui::Area::new(Id::new(("modal-backdrop", id)))
         .order(egui::Order::Middle)
@@ -798,6 +855,7 @@ pub fn dialog_header(ui: &mut Ui, pal: &Palette, title: &str, subtitle: &str) ->
 
 /// A panel that slides in from the right edge of `area`, over the content.
 pub fn drawer<R>(ctx: &egui::Context, pal: &Palette, id: &str, area: Rect, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ctx.data_mut(|d| d.insert_temp(Id::new("overlay-open"), true));
     let t = motion::ease_out(motion::since_shown(ctx, Id::new(("drawer", id))) / motion::SLOW);
     let w = width.min(area.width() - 40.0);
     let x = area.right() - w * t - 8.0 * t;
@@ -874,14 +932,14 @@ pub enum ToastKind {
 }
 
 /// Draw toasts stacked at the bottom right; drops the ones that have expired.
-pub fn toasts(ctx: &egui::Context, pal: &Palette, list: &mut Vec<Toast>) {
+pub fn toasts(ctx: &egui::Context, pal: &Palette, list: &mut Vec<Toast>, bottom_offset: f32) {
     let now = ctx.input(|i| i.time);
     list.retain(|t| now - t.born < 4.5);
     if list.is_empty() {
         return;
     }
     let screen = ctx.content_rect();
-    let mut y = screen.bottom() - 20.0;
+    let mut y = screen.bottom() - 20.0 - bottom_offset;
     for (i, t) in list.iter().enumerate().rev() {
         let age = (now - t.born) as f32;
         let a_in = motion::ease_out(age / 0.22);

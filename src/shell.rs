@@ -22,6 +22,17 @@ pub fn state_color(pal: &Palette, s: TabState) -> Color32 {
     }
 }
 
+fn tab_step(i: &mut egui::InputState) -> i32 {
+    // egui ignores extra Shift when matching Ctrl+Tab, so consume the specific chord first.
+    if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageUp) {
+        -1
+    } else if i.consume_key(Modifiers::CTRL, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageDown) {
+        1
+    } else {
+        0
+    }
+}
+
 impl App {
     pub fn frame_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -35,7 +46,7 @@ impl App {
         if self.lock.shown {
             self.lock_screen(ui);
             let mut toasts = std::mem::take(&mut self.toasts);
-            w::toasts(&ctx, &pal, &mut toasts);
+            w::toasts(&ctx, &pal, &mut toasts, 0.0);
             self.toasts = toasts;
             return;
         }
@@ -79,8 +90,9 @@ impl App {
 
         self.drawers(&ctx, body);
         self.dialogs(&ctx);
+        let update_height = self.update_toast(&ctx);
         let mut toasts = std::mem::take(&mut self.toasts);
-        w::toasts(&ctx, &pal, &mut toasts);
+        w::toasts(&ctx, &pal, &mut toasts, update_height);
         self.toasts = toasts;
         w::resize_edges(&ctx);
     }
@@ -90,14 +102,13 @@ impl App {
         let mut open_palette = false;
         let mut local = false;
         let mut close = false;
-        let mut next: i32 = 0;
         let mut settings = false;
         let mut toggle_side = false;
         let mut lock = false;
         // Only keys a terminal program never receives: Ctrl+Shift combinations, Ctrl+Tab, Ctrl+,
         // and Ctrl+PgUp/PgDn (the Windows Terminal and GNOME Terminal set). Plain Ctrl+letter
         // keys belong to the shell and the programs in it (nano, vim, emacs, readline, tmux).
-        ctx.input_mut(|i| {
+        let next = ctx.input_mut(|i| {
             if i.consume_key(ctrl_shift, Key::P) {
                 open_palette = true;
             }
@@ -110,18 +121,13 @@ impl App {
             if i.consume_key(ctrl_shift, Key::W) {
                 close = true;
             }
-            if i.consume_key(Modifiers::CTRL, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageDown) {
-                next = 1;
-            }
-            if i.consume_key(ctrl_shift, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageUp) {
-                next = -1;
-            }
             if i.consume_key(Modifiers::CTRL, Key::Comma) {
                 settings = true;
             }
             if i.consume_key(ctrl_shift, Key::B) {
                 toggle_side = true;
             }
+            tab_step(i)
         });
         if lock {
             self.lock_now();
@@ -181,11 +187,20 @@ impl App {
             w::wordmark_centred(&mut bui, &pal, 15.0);
         }
         let inner = Rect::from_min_max(pos2(rect.left() + 12.0, brand.bottom()), pos2(rect.right() - 8.0, rect.bottom() - 10.0));
+        let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 78.0), inner.max);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
         let ui = &mut ui;
+        // Short windows need room for sessions. Keep the navigation hit targets full size.
+        let compact = rect.height() < 700.0;
+        if compact {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 17.0;
+        }
 
         // Quick connect.
         let (qr, qresp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        qresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, qresp.enabled(), "Quick connect"));
+        w::focus_ring(ui, &pal, &qresp);
         let h = motion::hover(ui, &qresp);
         ui.painter().rect(qr, 9.0, motion::mix(pal.control, pal.hover, h), Stroke::new(1.0, motion::mix(pal.border, pal.border_hi, h)), StrokeKind::Inside);
         icons::paint(ui.painter(), Rect::from_center_size(pos2(qr.left() + 18.0, qr.center().y), vec2(15.0, 15.0)), Icon::Bolt, pal.accent);
@@ -197,7 +212,7 @@ impl App {
         if qresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.v.palette = Some(crate::dialogs::CmdPalette::default());
         }
-        ui.add_space(14.0);
+        ui.add_space(if compact { 8.0 } else { 14.0 });
 
         // Navigation.
         let vault_active = self.active.is_none();
@@ -215,7 +230,7 @@ impl App {
             let r = nav_row(ui, &pal, page.icon(), page.title(), count, vault_active && self.page == page, page == Page::Forwards && running > 0);
             rows.push((page, r));
         }
-        ui.add_space(10.0);
+        ui.add_space(if compact { 6.0 } else { 10.0 });
         section_label(ui, &pal, "Activity");
         let r = nav_row(ui, &pal, Icon::History, "History", Some(self.db.logs.len()), vault_active && self.page == Page::History, false);
         rows.push((Page::History, r));
@@ -233,7 +248,7 @@ impl App {
         }
 
         // Open sessions.
-        ui.add_space(10.0);
+        ui.add_space(if compact { 6.0 } else { 10.0 });
         section_label(ui, &pal, "Sessions");
         let mut activate = None;
         let mut close = None;
@@ -243,9 +258,8 @@ impl App {
                 ui.label(egui::RichText::new("No open sessions").size(12.5).color(pal.faint));
             });
         }
-        let footer_h = 92.0;
-        let list_h = (ui.available_height() - footer_h).max(40.0);
-        egui::ScrollArea::vertical().id_salt("side-sessions").max_height(list_h).show(ui, |ui| {
+        let list_h = (foot.top() - 14.0 - ui.cursor().top()).max(0.0);
+        egui::ScrollArea::vertical().id_salt("side-sessions").min_scrolled_height(0.0).max_height(list_h).show(ui, |ui| {
             for t in self.tabs.iter() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
                 let on = self.active == Some(t.id);
@@ -289,7 +303,6 @@ impl App {
         }
 
         // Footer: settings, theme, status.
-        let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 78.0), inner.max);
         let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::top_down(egui::Align::Min)));
         ui.painter().line_segment([pos2(foot.left() + 4.0, foot.top() - 6.0), pos2(foot.right() - 4.0, foot.top() - 6.0)], Stroke::new(1.0, pal.border));
         let sr = nav_row(&mut fui, &pal, Icon::Settings, "Settings", None, vault_active && self.page == Page::Settings, false);
@@ -303,11 +316,12 @@ impl App {
         fui.horizontal(|ui| {
             ui.add_space(10.0);
             let live = self.tabs.iter().filter(|t| t.state() == TabState::Live).count();
-            let dot = if live > 0 { pal.green } else { pal.faint };
-            let (dr, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-            ui.painter().circle_filled(dr.center(), 3.5, dot);
-            let txt = if live == 0 { "Offline".to_string() } else { format!("{} live session{}", live, if live == 1 { "" } else { "s" }) };
-            ui.label(egui::RichText::new(txt).size(12.0).color(pal.faint));
+            if live > 0 {
+                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 3.5, pal.green);
+                let txt = format!("{} live session{}", live, if live == 1 { "" } else { "s" });
+                ui.label(egui::RichText::new(txt).size(12.0).color(pal.dim));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dark = self.dark;
                 if w::small_icon(ui, &pal, if dark { Icon::Sun } else { Icon::Moon }, if dark { "Light theme" } else { "Dark theme" }).clicked() {
@@ -470,6 +484,8 @@ fn section_label(ui: &mut Ui, pal: &Palette, text: &str) {
 
 fn nav_row(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, count: Option<usize>, on: bool, live: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), NAV_ROW_H), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), on, label));
+    w::focus_ring(ui, pal, &resp);
     let h = motion::hover(ui, &resp);
     let fill = if on { pal.active } else { pal.hover.gamma_multiply(h) };
     ui.painter().rect_filled(r, 8.0, fill);
@@ -489,4 +505,20 @@ fn nav_row(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, count: Option<us
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[test]
+fn tab_shortcuts_consume_the_correct_direction() {
+    for (key, modifiers, step) in [
+        (Key::Tab, Modifiers::CTRL | Modifiers::SHIFT, -1),
+        (Key::Tab, Modifiers::CTRL, 1),
+        (Key::PageUp, Modifiers::CTRL, -1),
+        (Key::PageDown, Modifiers::CTRL, 1),
+        (Key::Tab, Modifiers::NONE, 0),
+    ] {
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        assert_eq!(tab_step(&mut input), step);
+        assert_eq!(input.events.is_empty(), step != 0);
+    }
 }

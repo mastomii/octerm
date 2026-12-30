@@ -1,6 +1,6 @@
 [package]
 name = "octerm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Octerm: a fast, local-first SSH client. Hosts, terminal, SFTP, keys, snippets and port forwarding, with optional end-to-end encrypted sync through your own Cloudflare account."
 license = "MIT"
@@ -12,10 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
-egui = "0.38.0"
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
+twemoji-assets = { version = "1.5.1", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-vt100 = "0.18.1"
+# vt100 0.18.1 with emoji-aware cell widths (see vendor/vt100/OCTERM.md).
+vt100 = { path = "vendor/vt100" }
+unicode-segmentation = "1.14"
 # Pure-Rust SSH: ED25519/ECDSA/RSA-SHA2 keys and post-quantum key exchange on every platform.
 russh = { version = "0.66", default-features = false, features = [
     "ring",

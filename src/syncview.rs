@@ -98,6 +98,34 @@ impl SyncUi {
     pub fn poke(&mut self, now: f64, after: f64) {
         self.next_at = self.next_at.min(now + after);
     }
+
+    // A checkpoint must never describe changes that exist only in memory.
+    fn checkpoint(&mut self, out: sync::CycleOut, local_saved: bool, save: impl FnOnce(&SyncState) -> Result<(), String>) -> Result<(), String> {
+        if !local_saved {
+            return Err("Waiting for local changes to be saved.".into());
+        }
+        let Some(st) = &self.state else { return Ok(()) };
+        let next = SyncState { cursor: out.cursor, hashes: out.hashes, last_ok: crate::model::now_ms(), ..st.clone() };
+        save(&next).map_err(|e| format!("Could not save sync progress: {}", e))?;
+        self.state = Some(next);
+        self.error.clear();
+        self.last = (out.pulled, out.pushed);
+        Ok(())
+    }
+}
+
+#[test]
+fn checkpoint_requires_both_writes() {
+    let mut ui = SyncUi::new(false);
+    ui.state = Some(SyncState { cursor: 1, ..Default::default() });
+    let cycle = || sync::CycleOut { changes: vec![], cursor: 2, hashes: Default::default(), pulled: 1, pushed: 0, ip: String::new() };
+    assert!(ui.checkpoint(cycle(), false, |_| panic!("attempted checkpoint after failed database save")).is_err());
+    assert!(ui.checkpoint(cycle(), true, |_| Err("disk full".into())).is_err());
+    let previous = ui.state.as_ref().unwrap();
+    assert_eq!((previous.cursor, previous.last_ok, ui.last), (1, 0, (0, 0)));
+    ui.checkpoint(cycle(), true, |_| Ok(())).unwrap();
+    assert_eq!(ui.state.unwrap().cursor, 2);
+    assert_eq!(ui.last, (1, 0));
 }
 
 fn spawn(ctx: &egui::Context, tx: &Sender<Msg>, f: impl FnOnce(&dyn Fn(Msg)) + Send + 'static) {
@@ -118,7 +146,7 @@ impl App {
         while let Ok(m) = self.sync.rx.try_recv() {
             self.sync_msg(ctx, now, m);
         }
-        if self.sync.state.is_none() || self.demo {
+        if self.sync.state.is_none() || self.demo || self.dirty {
             return;
         }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
@@ -177,21 +205,24 @@ impl App {
         self.toast(why.to_string(), ToastKind::Error);
     }
 
-    fn sync_turned_on(&mut self, ctx: &egui::Context, st: SyncState, now: f64) {
-        if let Err(e) = sync::save_state(&st) {
-            self.toast(format!("Could not save the sync settings: {}", e), ToastKind::Error);
-        }
+    fn sync_turned_on(&mut self, ctx: &egui::Context, st: SyncState, now: f64) -> bool {
         // Access-log rows made here before sync have no device id yet: they are this device's.
-        crate::access::set_device(&st.device_id, &st.device_name);
         for a in self.db.access.iter_mut().filter(|a| a.device_id.is_empty()) {
             a.device_id = st.device_id.clone();
             a.device_name = st.device_name.clone();
         }
+        // Even a fresh installation needs a database before it has a sync snapshot.
+        if let Err(e) = crate::store::save(&self.db).and_then(|_| sync::save_state(&st)) {
+            self.toast(format!("Could not enable sync: {}", e), ToastKind::Error);
+            return false;
+        }
+        crate::access::set_device(&st.device_id, &st.device_name);
         self.sync.state = Some(st);
         self.sync.error.clear();
         self.sync.devices_loaded = false;
         self.sync.next_at = now;
         self.sync_load_devices(ctx);
+        true
     }
 
     fn sync_msg(&mut self, ctx: &egui::Context, now: f64, m: Msg) {
@@ -200,20 +231,20 @@ impl App {
                 self.sync.busy = false;
                 match r {
                     Ok(out) => {
+                        if self.sync.state.is_none() {
+                            return;
+                        }
                         let n = sync::apply(&mut self.db, &out.changes);
-                        if crate::access::set_public_ip(&mut self.db, &out.ip) {
+                        if crate::access::set_public_ip(&mut self.db, &out.ip) || n > 0 {
                             self.mark_dirty();
                         }
-                        if let Some(st) = self.sync.state.as_mut() {
-                            st.cursor = out.cursor;
-                            st.hashes = out.hashes;
-                            st.last_ok = crate::model::now_ms();
-                            let _ = sync::save_state(st);
-                        }
-                        self.sync.error.clear();
-                        self.sync.last = (out.pulled, out.pushed);
-                        if n > 0 {
-                            self.mark_dirty();
+                        let changed = self.dirty;
+                        let saved = !changed || self.save_local();
+                        if let Err(e) = self.sync.checkpoint(out, saved, sync::save_state) {
+                            self.sync.error = e;
+                            self.sync.next_at = now + 30.0;
+                        } else if changed {
+                            self.sync_after_save(now);
                         }
                     }
                     Err(ApiError::Unauthorized(_)) => self.sync_signed_out("This computer was removed from sync. Your data here is kept."),
@@ -311,9 +342,10 @@ impl App {
             Msg::Joined(r) => match r {
                 Ok(st) => {
                     let name = st.device_name.clone();
-                    self.sync_turned_on(ctx, st, now);
                     self.sync.dialog = None;
-                    self.toast(format!("{} is now syncing.", name), ToastKind::Success);
+                    if self.sync_turned_on(ctx, st, now) {
+                        self.toast(format!("{} is now syncing.", name), ToastKind::Success);
+                    }
                 }
                 Err(e) => {
                     if let Some(Dialog::Join { busy, error, check, cancel, .. }) = self.sync.dialog.as_mut() {
@@ -507,6 +539,7 @@ impl App {
                 icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), Icon::Cloud, fg);
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width() - 150.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let title = if self.sync.busy {
                         "Syncing…".to_string()
@@ -571,9 +604,10 @@ impl App {
                     icons::paint(ui.painter(), r, if phone { Icon::Phone } else { Icon::Monitor }, pal.dim);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 180.0);
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&d.name).size(13.0).color(pal.text));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&d.name).size(13.0).color(pal.text)).wrap());
                             if d.main {
                                 w::badge(ui, "Main device", pal.amber, pal.amber.gamma_multiply(0.14), None, None)
                                     .on_hover_text("Removes devices and makes new recovery keys. No other device can remove it.");
@@ -960,7 +994,7 @@ impl App {
                 w::hint(ui, &pal, "Keep it in a password manager or print it. Anyone with this key and your sync server can read your synced data, and Octerm cannot recover it for you.");
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    w::switch(ui, &pal, saved);
+                    w::switch(ui, &pal, saved, "I have saved my recovery key");
                     ui.label(RichText::new("I have saved my recovery key").size(13.0).color(pal.text));
                 });
                 ui.add_space(16.0);
@@ -1021,7 +1055,7 @@ impl App {
                         code_field(ui, recovery, "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX", 14.0, 32);
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            w::switch(ui, &pal, main);
+                            w::switch(ui, &pal, main, "Make this computer the main device");
                             ui.label(RichText::new("Make this computer the main device").size(12.5).color(pal.text))
                                 .on_hover_text("The main device removes devices and makes new recovery keys. Turn this on when the old main device is lost.");
                         });

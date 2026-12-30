@@ -1,5 +1,5 @@
 //! End to end: the real `cloud/worker.js` on Node's SQLite (`cloud/devserver.mjs`), two devices,
-//! set-up, pairing, merging, deletes, recovery and removing a device. Skipped when Node is missing.
+//! set-up, pairing, merging, deletes, recovery and removing a device. Skipped locally without Node.
 
 use super::api::{ApiError, Worker};
 use super::*;
@@ -15,16 +15,32 @@ struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 fn server() -> Option<Server> {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/cloud/devserver.mjs");
-    let mut child = Command::new("node").arg(script).arg("0").stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().ok()?;
-    let mut line = String::new();
-    BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-    let port = line.trim().strip_prefix("listening ")?.to_string();
-    Some(Server { child, url: format!("http://127.0.0.1:{}", port) })
+    let child = match Command::new("node").arg(script).arg("0").stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => return None,
+        Err(e) => panic!("Could not start node {script}: {e}"),
+    };
+    // Own the child before checking readiness so a failed startup also kills and reaps it.
+    let mut server = Server { child, url: String::new() };
+    let stdout = server.child.stdout.take().expect("piped worker stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(15))
+        .expect("No startup response from cloud/devserver.mjs")
+        .expect("cloud/devserver.mjs exited before listening. Check Node's SQLite support and stderr")
+        .expect("Could not read worker startup response");
+    let port = line.strip_prefix("listening ").and_then(|s| s.parse::<u16>().ok()).filter(|&p| p != 0)
+        .unwrap_or_else(|| panic!("Unexpected worker startup response: {line:?}"));
+    server.url = format!("http://127.0.0.1:{port}");
+    Some(server)
 }
 
 /// Set up through the dev server's D1 query endpoint, the way `provision` does through Cloudflare.
@@ -61,6 +77,23 @@ impl Dev {
         self.state.hashes = out.hashes;
         Ok((out.pulled, out.pushed))
     }
+}
+
+#[test]
+fn legacy_host_snapshots_preserve_unsynced_edits() {
+    let mut db = Db::default();
+    let mut h = host("h1", "web");
+    h.last_connected = 123;
+    let mut state = SyncState::default();
+    state.hashes.insert("host/h1".into(), item("host", &h.id, &h).hash);
+    db.hosts.push(h);
+    db.hosts[0].port = 2222;
+    assert!(!state.migrate_host_hashes(&db));
+    db.hosts[0].port = 22;
+    assert!(state.migrate_host_hashes(&db));
+    db.hosts[0].last_connected = 456;
+    assert_eq!(state.hashes["host/h1"], items(&db)[0].hash);
+    assert!(!state.migrate_host_hashes(&db));
 }
 
 #[test]
@@ -120,6 +153,33 @@ fn sync_end_to_end() {
 
     a.sync().unwrap();
     assert!(a.db.host("h9").is_some(), "the laptop's host reaches the desk");
+
+    // An old snapshot and an ordinary connection on B must not overwrite an edit on A.
+    let laptop = b.db.hosts.iter_mut().find(|h| h.id == "h1").unwrap();
+    laptop.last_connected = 100;
+    b.state.hashes.insert("host/h1".into(), item("host", &laptop.id, laptop).hash);
+    assert!(b.state.migrate_host_hashes(&b.db));
+    assert_eq!(b.sync().unwrap(), (0, 0));
+    a.db.hosts.iter_mut().find(|h| h.id == "h1").unwrap().address = "new.example".into();
+    assert_eq!(a.sync().unwrap(), (0, 1));
+    b.db.hosts.iter_mut().find(|h| h.id == "h1").unwrap().last_connected = 200;
+    assert_eq!(b.sync().unwrap(), (1, 0));
+    assert_eq!(b.db.host("h1").unwrap().address, "new.example");
+    assert_eq!(b.db.host("h1").unwrap().last_connected, 200);
+    assert_eq!(a.sync().unwrap(), (0, 0));
+
+    // A legacy device still sends its own timestamp with a real edit.
+    let mut old = a.db.host("h1").unwrap().clone();
+    old.last_connected = 300;
+    old.label = "old-client-edit".into();
+    let legacy = item("host", &old.id, &old);
+    let out = cycle(&a.state.worker(), &fresh.key, &[legacy], a.state.cursor, &BTreeMap::from([("host/h1".into(), a.state.hashes["host/h1"].clone())])).unwrap();
+    assert_eq!(out.pushed, 1);
+    assert_eq!(b.sync().unwrap(), (1, 0));
+    assert_eq!(b.db.host("h1").unwrap().label, "old-client-edit");
+    assert_eq!(b.db.host("h1").unwrap().last_connected, 200);
+    assert_eq!(b.sync().unwrap(), (0, 0));
+    a.sync().unwrap();
 
     // The laptop's access log reaches the desk, sealed on the way.
     b.db.access.push(crate::model::Access {

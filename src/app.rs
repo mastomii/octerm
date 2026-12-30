@@ -177,7 +177,8 @@ pub struct App {
     pub ctx: egui::Context,
     pub db: Db,
     pub dirty: bool,
-    pub dirty_at: f64,
+    save_at: f64,
+    save_failed: bool,
     pub pal: Palette,
     pub dark: bool,
     pub fade: Option<(Palette, Palette, f64)>,
@@ -204,6 +205,7 @@ pub struct App {
     pub term_bold: bool,
     pub shells: Vec<(String, String)>,
     pub sync: crate::syncview::SyncUi,
+    pub updates: crate::updateview::Updates,
     pub lock: crate::lockview::LockUi,
 }
 
@@ -215,12 +217,18 @@ impl App {
         // Sealed files without `lock.json`: hold everything, as when locked (see `lockview`).
         let missing = !demo && crate::lock::orphaned();
         let locked = !demo && (crate::lock::enabled() || missing);
+        let mut lock = crate::lockview::LockUi::new(locked, missing);
         let mut db = if demo {
             crate::demo::db()
         } else if locked {
             crate::model::Db::default()
         } else {
-            store::load()
+            store::load().unwrap_or_else(|e| {
+                lock.shown = true;
+                lock.booting = true;
+                lock.load_error = Some(e);
+                Db::default()
+            })
         };
         if launch.light {
             db.settings.theme = "light".into();
@@ -236,7 +244,8 @@ impl App {
             ctx: ctx.clone(),
             db,
             dirty: false,
-            dirty_at: 0.0,
+            save_at: 0.0,
+            save_failed: false,
             pal,
             dark,
             fade: None,
@@ -261,12 +270,14 @@ impl App {
             font_name,
             term_bold,
             shells: crate::term::local_shells(),
-            sync: crate::syncview::SyncUi::new(!demo && !locked),
-            lock: crate::lockview::LockUi::new(locked, missing),
+            sync: crate::syncview::SyncUi::new(!demo && !lock.booting),
+            updates: Default::default(),
+            lock,
         };
         if demo {
             crate::demo::stage(&mut app, &launch);
-        } else if !locked {
+            app.updates.demo(&launch.dialog, &mut app.db.settings);
+        } else if !app.lock.booting {
             app.after_load();
         }
         app
@@ -276,8 +287,13 @@ impl App {
     pub fn after_load(&mut self) {
         // Transcripts left plain by a crash while the lock was on.
         crate::lock::seal_logs(&[]);
-        if let Some(st) = self.sync.state.as_ref() {
+        if let Some(st) = self.sync.state.as_mut() {
             crate::access::set_device(&st.device_id, &st.device_name);
+            if st.migrate_host_hashes(&self.db) {
+                if let Err(e) = crate::sync::save_state(st) {
+                    self.sync.error = format!("Could not save sync progress: {e}");
+                }
+            }
         }
         if crate::access::close_stale(&mut self.db) {
             self.mark_dirty();
@@ -307,22 +323,39 @@ impl App {
 
     pub fn mark_dirty(&mut self) {
         if !self.dirty {
-            self.dirty_at = self.ctx.input(|i| i.time);
+            self.save_at = self.ctx.input(|i| i.time) + 0.8;
         }
         self.dirty = true;
     }
 
     pub fn save_now(&mut self) {
+        if self.save_local() {
+            self.sync_after_save(self.ctx.input(|i| i.time));
+        }
+    }
+
+    pub(crate) fn save_local(&mut self) -> bool {
         if self.demo || self.lock.booting {
             self.dirty = false;
-            return;
+            return false;
         }
         if let Err(e) = store::save(&self.db) {
-            self.toast(format!("Could not save: {}", e), ToastKind::Error);
+            if !self.save_failed {
+                self.toast(format!("Could not save: {}. Retrying in 30 seconds.", e), ToastKind::Error);
+            }
+            self.save_failed = true;
+            self.dirty = true;
+            self.save_at = self.ctx.input(|i| i.time) + 30.0;
+            self.ctx.request_repaint_after(std::time::Duration::from_secs(30));
+            return false;
         }
+        self.local_saved();
+        true
+    }
+
+    pub(crate) fn local_saved(&mut self) {
+        self.save_failed = false;
         self.dirty = false;
-        let now = self.ctx.input(|i| i.time);
-        self.sync_after_save(now);
     }
 
     pub fn tab_index(&self, id: u64) -> Option<usize> {
@@ -415,6 +448,14 @@ impl App {
     }
 
     pub fn request_close(&mut self, id: u64) {
+        if let Some(i) = self.tab_index(id) {
+            if let TabKind::Sftp(s) = &mut self.tabs[i].kind {
+                if s.editor.as_mut().is_some_and(|ed| ed.guard_close()) {
+                    self.active = Some(id);
+                    return;
+                }
+            }
+        }
         let live = self.tab_index(id).map(|i| self.tabs[i].state() == TabState::Live).unwrap_or(false);
         let is_term = self.tab_index(id).map(|i| matches!(self.tabs[i].kind, TabKind::Term(_))).unwrap_or(false);
         if live && is_term && self.db.settings.confirm_close {
@@ -522,11 +563,11 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        if self.dirty && now - self.dirty_at > 0.8 {
+        if self.dirty && now >= self.save_at {
             self.save_now();
         }
         if self.dirty {
-            ctx.request_repaint_after(std::time::Duration::from_millis(900));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((self.save_at - now).max(0.0)));
         }
         self.sync_tick(ctx, now);
         self.screenshot(ctx);
@@ -675,7 +716,7 @@ impl App {
                         match &mut self.tabs[i].kind {
                             TabKind::Term(t) => {
                                 t.finish_log(&mut self.db, "reconnect");
-                                t.reconnect(&self.db.settings, asker, &self.ctx);
+                                t.reconnect(&self.db, asker, &self.ctx);
                             }
                             TabKind::Sftp(s) => s.reconnect(asker, &self.ctx),
                         }

@@ -40,6 +40,47 @@ pub struct Pane {
     pub hidden: bool,
 }
 
+impl Pane {
+    fn listing_failed(&mut self, path: String, msg: String, background: bool, notes: &mut Vec<(String, ToastKind)>) {
+        if background {
+            if path == self.path {
+                notes.push((format!("Cannot refresh {}: {}", path, msg), ToastKind::Error));
+            }
+            return;
+        }
+        self.loading = false;
+        if !self.path.is_empty() && self.path != path {
+            notes.push((format!("Cannot open {}: {}", path, msg), ToastKind::Error));
+            return;
+        }
+        self.error = format!("Cannot open {}: {}", path, msg);
+        self.path = path;
+        self.entries.clear();
+        self.sel.clear();
+        self.anchor = None;
+    }
+
+    fn visible_rows(&mut self, filter_changed: bool) -> Vec<usize> {
+        if filter_changed {
+            self.anchor = None;
+        }
+        let q = self.filter.to_lowercase();
+        let mut visible = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if (self.hidden || !e.name.starts_with('.')) && (q.is_empty() || e.name.to_lowercase().contains(&q)) {
+                visible.push(i);
+            } else {
+                self.sel.remove(&e.path);
+            }
+        }
+        visible
+    }
+
+    fn selected(&self) -> Vec<Entry> {
+        self.entries.iter().filter(|e| self.sel.contains(&e.path)).cloned().collect()
+    }
+}
+
 pub struct JobView {
     pub id: u64,
     pub label: String,
@@ -78,6 +119,35 @@ pub struct Editor {
     hl: Option<(u64, egui::text::LayoutJob)>,
     /// Asking whether to throw away unsaved changes.
     asking: bool,
+    saving: bool,
+}
+
+impl Editor {
+    fn begin_save(&mut self) -> Option<Cmd> {
+        if self.saving || self.text == self.original {
+            return None;
+        }
+        self.saving = true;
+        self.asking = false;
+        Some(Cmd::WriteText(self.path.clone(), self.text.clone()))
+    }
+
+    fn finish_save(&mut self, result: Result<String, String>) -> (String, ToastKind) {
+        self.saving = false;
+        let name = sftp::file_name(&self.path);
+        match result {
+            Ok(saved) => {
+                self.original = saved;
+                (format!("Saved {}", name), ToastKind::Success)
+            }
+            Err(e) => (format!("Cannot save {}: {}", name, e), ToastKind::Error),
+        }
+    }
+
+    pub fn guard_close(&mut self) -> bool {
+        self.asking = !self.saving && self.text != self.original;
+        self.saving || self.asking
+    }
 }
 
 /// A remote file opened in a local app. Saved changes are uploaded back.
@@ -105,6 +175,7 @@ pub struct SftpTab {
     pub conn: SConn,
     pub remote: Pane,
     pub local: Pane,
+    remote_active: bool,
     pub jobs: Vec<JobView>,
     next_job: u64,
     dialog: Option<Dialog>,
@@ -174,6 +245,7 @@ impl SftpTab {
             worker: None,
             conn: SConn::Connecting("Connecting…".into()),
             remote: Pane::default(),
+            remote_active: true,
             local: Pane { path: sftp::local_home(), ..Default::default() },
             jobs: Vec::new(),
             next_job: 1,
@@ -197,6 +269,7 @@ impl SftpTab {
             worker: None,
             conn: SConn::Ready,
             remote: Pane { path: remote_path.into(), entries: remote, ..Default::default() },
+            remote_active: true,
             local: Pane { path: sftp::local_home(), ..Default::default() },
             jobs: Vec::new(),
             next_job: 1,
@@ -212,7 +285,7 @@ impl SftpTab {
     /// Screenshot mode: the built-in editor on a file.
     pub fn demo_editor(&mut self, path: &str, text: &str) {
         let lang = crate::syntax::detect(&sftp::file_name(path), text);
-        self.editor = Some(Editor { path: path.into(), original: text.into(), text: text.into(), lang, hl: None, asking: false });
+        self.editor = Some(Editor { path: path.into(), original: text.into(), text: text.into(), lang, hl: None, asking: false, saving: false });
     }
 
     /// Screenshot mode: the editor with an unsaved change, asking before it closes.
@@ -244,7 +317,7 @@ impl SftpTab {
     pub fn reconnect(&mut self, asker: Asker, ctx: &egui::Context) {
         self.worker = None;
         self.conn = SConn::Connecting("Connecting…".into());
-        self.worker = Some(sftp::spawn(self.target.clone(), asker, ctx.clone()));
+        self.worker = Some(sftp::spawn_at(self.target.clone(), asker, ctx.clone(), self.remote.path.clone()));
     }
 
     pub fn state(&self) -> TabState {
@@ -285,8 +358,16 @@ impl SftpTab {
         let mut dirty = false;
         let Some(wk) = &self.worker else { return false };
         let mut evs = Vec::new();
-        while let Ok(e) = wk.rx.try_recv() {
-            evs.push(e);
+        loop {
+            match wk.rx.try_recv() {
+                Ok(e) => evs.push(e),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    evs.push(Event::Closed);
+                    break;
+                }
+            }
         }
         for e in evs {
             match e {
@@ -318,36 +399,41 @@ impl SftpTab {
                         }
                     }
                 }
-                Event::Ready { home } => {
+                Event::Ready { path } => {
                     self.conn = SConn::Ready;
                     self.finish_access(db);
                     self.access = crate::access::begin(db, &self.target, if self.files { "files" } else { "sftp" }, &self.link);
                     dirty = true;
-                    let p = if self.remote.path.is_empty() { home } else { self.remote.path.clone() };
-                    self.list_remote(&p);
+                    // The worker already requests this listing on connect.
+                    self.remote.path = path;
+                    self.remote.loading = true;
                 }
+                Event::ListingFailed { path, msg, background } => self.remote.listing_failed(path, msg, background, notes),
                 Event::Listing { path, entries, background } => {
                     // A refresh after a background upload only matters if that folder is open.
-                    if background && path != self.remote.path {
+                    if background && (path != self.remote.path || self.remote.loading || !self.remote.error.is_empty()) {
                         continue;
                     }
                     if path != self.remote.path {
                         self.remote.sel.clear();
-                        self.remote.anchor = None;
                         self.remote.filter.clear();
                     }
                     self.remote.path = path;
                     self.remote.entries = entries;
+                    self.remote.anchor = None;
                     self.remote.loading = false;
                     self.remote.error.clear();
                     let paths: HashSet<String> = self.remote.entries.iter().map(|e| e.path.clone()).collect();
                     self.remote.sel.retain(|p| paths.contains(p));
                 }
                 Event::Info(m) => notes.push((m, ToastKind::Success)),
-                Event::Error(e) => {
-                    self.remote.loading = false;
-                    notes.push((e, ToastKind::Error));
+                Event::TouchFailed { path, msg } => {
+                    if self.dialog.is_none() && self.remote.path == sftp::parent(&path) {
+                        self.dialog = Some(Dialog::Touch { name: sftp::file_name(&path) });
+                    }
+                    notes.push((format!("Cannot create {}: {}", path, msg), ToastKind::Error));
                 }
+                Event::Error(e) => notes.push((e, ToastKind::Error)),
                 Event::Job { job, done, total, current } => {
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job) {
                         j.done = done;
@@ -380,37 +466,43 @@ impl SftpTab {
                     if let Some(ed) = self.edits.iter_mut().find(|x| x.uploading == Some(job)) {
                         ed.uploading = None;
                         let name = sftp::file_name(&ed.remote);
-                        let dir = sftp::parent(&ed.remote);
                         notes.push((if ok { format!("Saved {} to the server", name) } else { msg }, if ok { ToastKind::Success } else { ToastKind::Error }));
                         self.jobs.retain(|j| j.id != job);
-                        if ok && dir == self.remote.path {
-                            let p = self.remote.path.clone();
-                            self.list_remote(&p);
-                        }
                         continue;
                     }
                     notes.push((msg, if ok { ToastKind::Success } else { ToastKind::Error }));
-                    if upload {
-                        let p = self.remote.path.clone();
-                        self.list_remote(&p);
-                    } else if !self.files {
+                    // Uploads already trigger a background listing in the worker.
+                    if !upload && !self.files {
                         self.refresh_local();
                     }
                 }
                 Event::Text { path, text } => {
+                    if self.editor.is_some() {
+                        continue;
+                    }
                     let lang = crate::syntax::detect(&sftp::file_name(&path), &text);
-                    self.editor = Some(Editor { path, original: text.clone(), text, lang, hl: None, asking: false });
+                    self.editor = Some(Editor { path, original: text.clone(), text, lang, hl: None, asking: false, saving: false });
+                }
+                Event::TextSaved { path, result } => {
+                    if let Some(ed) = self.editor.as_mut().filter(|ed| ed.path == path && ed.saving) {
+                        notes.push(ed.finish_save(result));
+                    }
                 }
                 Event::Failed(e) => {
                     self.conn = SConn::Failed(e);
                     dirty |= self.finish_access(db);
                 }
                 Event::Closed => {
-                    if self.conn == SConn::Ready {
+                    if matches!(self.conn, SConn::Ready | SConn::Connecting(_)) {
                         self.conn = SConn::Closed;
                     }
                     dirty |= self.finish_access(db);
                 }
+            }
+        }
+        if self.conn != SConn::Ready {
+            if let Some(ed) = self.editor.as_mut().filter(|ed| ed.saving) {
+                notes.push(ed.finish_save(Err("Connection interrupted.".into())));
             }
         }
         dirty
@@ -662,12 +754,28 @@ fn crumbs(path: &str, remote: bool) -> Vec<(String, String)> {
     v
 }
 
+fn pane_focus(ui: &Ui, remote_active: &mut bool, local: Rect, remote: Rect) {
+    if ui.input(|i| i.pointer.any_pressed()) {
+        if ui.rect_contains_pointer(local) {
+            *remote_active = false;
+        } else if ui.rect_contains_pointer(remote) {
+            *remote_active = true;
+        }
+    } else if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6)) {
+        *remote_active = !*remote_active;
+    }
+}
+
 /// One file list with its header. Returns what the user asked for.
 /// `files`: the pane is the whole file manager (server only); `clip` is how many entries are cut.
 #[allow(clippy::too_many_arguments)]
-fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, id: &str, other_ready: bool, files: Option<(&str, usize)>) -> Vec<PAct> {
+fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, id: &str, other_ready: bool, files: Option<(&str, usize)>, active: bool) -> Vec<PAct> {
     let mut out = Vec::new();
     let full = ui.max_rect();
+    let previous_filter = p.filter.clone();
+    let previous_hidden = p.hidden;
+    let mut transfer = false;
+    let mut delete = false;
     // Header: title + actions.
     ui.horizontal(|ui| {
         icons::show(ui, if remote { Icon::Server } else { Icon::Monitor }, 15.0, pal.accent);
@@ -675,34 +783,35 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
             Some((t, _)) => t.to_string(),
             None => if remote { "Remote" } else { "Local" }.to_string(),
         };
-        ui.label(egui::RichText::new(title).font(theme::semibold(13.5)).color(pal.text));
+        let label = ui.label(egui::RichText::new(title).font(theme::semibold(13.5)).color(pal.text));
+        if files.is_none() {
+            label.on_hover_text("F6 switches between Local and Remote");
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let sel: Vec<Entry> = p.entries.iter().filter(|e| p.sel.contains(&e.path)).cloned().collect();
+            let selected = ready && p.error.is_empty() && !p.sel.is_empty();
             if let Some((_, clip)) = files {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if w::button_sized(ui, pal, w::Kind::Primary, Some(Icon::Upload), "Upload", 28.0).on_hover_text("Choose files on this computer to upload here (or drop them on the window)").clicked() && ready {
                     out.push(PAct::UploadPick);
                 }
-                let dl = w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Download), "Download", 28.0).on_hover_text(if sel.is_empty() { "Select files or folders first" } else { "Save the selection on this computer" });
-                if dl.clicked() && !sel.is_empty() {
-                    out.push(PAct::Transfer(sel.clone()));
-                }
+                transfer = ui.add_enabled_ui(selected, |ui| w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Download), "Download", 28.0))
+                    .inner.on_hover_text("Save the selection on this computer").on_disabled_hover_text("Select files or folders first").clicked();
                 if clip > 0 && w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Copy), &format!("Paste {}", clip), 28.0).on_hover_text("Move the cut items into this folder").clicked() {
                     out.push(PAct::Paste);
                 }
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
-            } else if remote {
-                if w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Download), "Download", 28.0).on_hover_text("Copy the selection to the local folder").clicked() && !sel.is_empty() {
-                    out.push(PAct::Transfer(sel.clone()));
-                }
-            } else if w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Upload), "Upload", 28.0).on_hover_text("Copy the selection to the remote folder").clicked() && !sel.is_empty() && other_ready {
-                out.push(PAct::Transfer(sel.clone()));
+            } else {
+                let (icon, label, tip) = if remote {
+                    (Icon::Download, "Download", "Copy the selection to the local folder")
+                } else {
+                    (Icon::Upload, "Upload", "Copy the selection to the remote folder")
+                };
+                transfer = ui.add_enabled_ui(selected && other_ready, |ui| w::button_sized(ui, pal, w::Kind::Secondary, Some(icon), label, 28.0))
+                    .inner.on_hover_text(tip).clicked();
             }
-            if w::small_icon(ui, pal, Icon::Trash, "Delete selection").clicked() && !sel.is_empty() {
-                out.push(PAct::Delete(sel));
-            }
+            delete = ui.add_enabled_ui(selected, |ui| w::small_icon(ui, pal, Icon::Trash, "Delete selection")).inner.clicked();
             if w::small_icon(ui, pal, Icon::FolderPlus, "New folder").clicked() {
                 out.push(PAct::Mkdir);
             }
@@ -779,68 +888,100 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         }
         w::search_field(ui, pal, &mut p.filter, "Filter", ui.available_width(), &format!("{}-filter", id));
     });
+    // Resolve toolbar clicks after this frame's filter and dotfile toggle.
+    let visible = p.visible_rows(previous_hidden != p.hidden || previous_filter != p.filter);
+    if !p.sel.is_empty() {
+        if transfer {
+            out.push(PAct::Transfer(p.selected()));
+        }
+        if delete {
+            out.push(PAct::Delete(p.selected()));
+        }
+    }
     ui.add_space(8.0);
 
     // Column header.
     let list_rect = Rect::from_min_max(ui.cursor().min, full.max);
-    let cols = |r: Rect| {
-        let size_w = 84.0;
-        let date_w = 132.0;
-        let perm_w = if remote { 96.0 } else { 0.0 };
-        let right = r.right() - 10.0;
-        let perm_x = right - perm_w;
-        let date_x = perm_x - date_w;
-        let size_x = date_x - size_w;
-        (r.left() + 12.0, size_x, date_x, perm_x)
-    };
+    // Reserve room for the icon, filename and size before adding optional columns.
+    let nx = list_rect.left() + 12.0;
+    let name_x = nx + 26.0;
+    let right = list_rect.right() - 10.0;
+    let spare = right - name_x - 144.0 - 100.0;
+    let show_date = spare >= 132.0;
+    let show_perm = remote && spare >= 132.0 + 96.0;
+    let px = right - if show_perm { 96.0 } else { 0.0 };
+    let dx = px - if show_date { 132.0 } else { 0.0 };
+    let size_right = dx - 12.0;
     let head = Rect::from_min_size(list_rect.min, vec2(list_rect.width(), 26.0));
     {
         let pnt = ui.painter();
         pnt.rect_filled(head, egui::CornerRadius { nw: 8, ne: 8, ..Default::default() }, pal.control);
-        let (nx, sx, dx, px) = cols(head);
         let f = theme::semibold(11.0);
-        pnt.text(pos2(nx + 26.0, head.center().y), Align2::LEFT_CENTER, "NAME", f.clone(), pal.faint);
-        pnt.text(pos2(dx - 12.0, head.center().y), Align2::RIGHT_CENTER, "SIZE", f.clone(), pal.faint);
-        pnt.text(pos2(dx, head.center().y), Align2::LEFT_CENTER, "MODIFIED", f.clone(), pal.faint);
-        let _ = sx;
-        if remote {
+        pnt.text(pos2(name_x, head.center().y), Align2::LEFT_CENTER, "NAME", f.clone(), pal.faint);
+        pnt.text(pos2(size_right, head.center().y), Align2::RIGHT_CENTER, "SIZE", f.clone(), pal.faint);
+        if show_date {
+            pnt.text(pos2(dx, head.center().y), Align2::LEFT_CENTER, "MODIFIED", f.clone(), pal.faint);
+        }
+        if show_perm {
             pnt.text(pos2(px, head.center().y), Align2::LEFT_CENTER, "PERMISSIONS", f, pal.faint);
         }
-        pnt.rect_stroke(list_rect, 8.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+        let border = if active && files.is_none() { pal.accent } else { pal.border };
+        pnt.rect_stroke(list_rect, 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
     }
     let body = Rect::from_min_max(pos2(list_rect.left() + 1.0, head.bottom()), list_rect.max - vec2(1.0, 1.0));
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     if !ready {
         return out;
     }
-    if !p.error.is_empty() {
+    if !p.error.is_empty() && !p.loading {
         bui.add_space(20.0);
         bui.vertical_centered(|ui| {
             icons::show(ui, Icon::Alert, 22.0, pal.red);
-            ui.label(egui::RichText::new(&p.error).size(12.5).color(pal.dim));
+            ui.add(egui::Label::new(egui::RichText::new(&p.error).size(12.5).color(pal.dim)).wrap());
+            if remote && w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Refresh), "Retry", 28.0).clicked() {
+                out.push(PAct::Refresh);
+            }
         });
         return out;
     }
-    let q = p.filter.to_lowercase();
-    let visible: Vec<usize> = p
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| (p.hidden || !e.name.starts_with('.')) && (q.is_empty() || e.name.to_lowercase().contains(&q)))
-        .map(|(i, _)| i)
-        .collect();
+    if visible.is_empty() && !p.loading && !(remote && p.path.is_empty()) {
+        bui.add_space(((body.height() - 56.0) * 0.5).clamp(0.0, 48.0));
+        bui.vertical_centered(|ui| {
+            let mut action = |message, icon, label| {
+                ui.label(egui::RichText::new(message).size(12.5).color(pal.dim));
+                ui.add_space(4.0);
+                w::button_sized(ui, pal, w::Kind::Secondary, Some(icon), label, 28.0).clicked()
+            };
+            if !p.filter.is_empty() {
+                if action("Nothing matches the filter", Icon::Close, "Clear filter") {
+                    p.filter.clear();
+                    p.anchor = None;
+                }
+            } else if !p.entries.is_empty() {
+                if action("All files are hidden", Icon::Eye, "Show hidden files") {
+                    p.hidden = true;
+                    p.anchor = None;
+                }
+            } else if p.path.is_empty() {
+                if action("No drives available", Icon::Refresh, "Refresh") {
+                    out.push(PAct::Refresh);
+                }
+            } else if action("This folder is empty", Icon::FolderPlus, "New folder") {
+                out.push(PAct::Mkdir);
+            }
+        });
+    }
     let mods = bui.input(|i| i.modifiers);
-    egui::ScrollArea::vertical().id_salt((id, "list")).auto_shrink([false, false]).show_rows(&mut bui, ROW_H, visible.len() + 1, |ui, range| {
+    let rows = if visible.is_empty() { 0 } else { visible.len() + 1 };
+    egui::ScrollArea::vertical().id_salt((id, "list")).auto_shrink([false, false]).show_rows(&mut bui, ROW_H, rows, |ui, range| {
         for vi in range {
             let w_ = ui.available_width();
             if vi == visible.len() {
                 // Empty space below the list: clears the selection.
-                let (r, resp) = ui.allocate_exact_size(vec2(w_, ROW_H), Sense::click());
+                let (_, resp) = ui.allocate_exact_size(vec2(w_, ROW_H), Sense::click());
                 if resp.clicked() {
                     p.sel.clear();
-                }
-                if visible.is_empty() {
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, if p.entries.is_empty() { "This folder is empty" } else { "Nothing matches the filter" }, egui::FontId::proportional(12.5), pal.faint);
+                    p.anchor = None;
                 }
                 continue;
             }
@@ -851,23 +992,37 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
             let h = motion::hover(ui, &resp);
             let fill = if selected { pal.selection } else { pal.hover.gamma_multiply(h) };
             ui.painter().rect_filled(r.shrink2(vec2(4.0, 1.0)), 6.0, fill);
-            let (nx, _sx, dx, px) = cols(r);
             let icon = if e.is_dir { Icon::Folder } else { Icon::File };
             icons::paint(ui.painter(), Rect::from_center_size(pos2(nx + 8.0, r.center().y), vec2(16.0, 16.0)), icon, if e.is_dir { pal.accent } else { pal.dim });
-            let name_w = (dx - 100.0 - (nx + 26.0)).max(40.0);
+            let mut name_w = dx - 100.0 - name_x;
+            if !e.is_dir {
+                let size = ui.painter().text(pos2(size_right, r.center().y), Align2::RIGHT_CENTER, w::fmt_bytes(e.size), egui::FontId::proportional(12.0), pal.dim);
+                name_w = name_w.min(size.left() - 12.0 - name_x);
+            }
             let mut name = e.name.clone();
             if e.is_link {
                 name.push_str("  ↗");
             }
-            let g = ui.painter().layout(name, egui::FontId::proportional(13.0), pal.text, f32::INFINITY);
-            ui.painter().with_clip_rect(Rect::from_min_size(pos2(nx + 26.0, r.top()), vec2(name_w, r.height()))).galley(pos2(nx + 26.0, r.center().y - g.size().y / 2.0), g, pal.text);
-            if !e.is_dir {
-                ui.painter().text(pos2(dx - 12.0, r.center().y), Align2::RIGHT_CENTER, w::fmt_bytes(e.size), egui::FontId::proportional(12.0), pal.dim);
-            }
-            if e.mtime > 0 {
+            let font = egui::FontId::proportional(13.0);
+            let shown = w::elide(ui.painter(), &name, &font, name_w);
+            let resp = if shown != name || !show_date || (remote && !show_perm) {
+                resp.on_hover_ui(|ui| {
+                    ui.label(&name);
+                    if e.mtime > 0 {
+                        ui.label(format!("Modified  {}", w::fmt_date(e.mtime * 1000)));
+                    }
+                    if remote && e.perm.is_some() {
+                        ui.monospace(sftp::fmt_mode(e.perm));
+                    }
+                })
+            } else {
+                resp
+            };
+            ui.painter().with_clip_rect(r).text(pos2(name_x, r.center().y), Align2::LEFT_CENTER, shown, font, pal.text);
+            if show_date && e.mtime > 0 {
                 ui.painter().text(pos2(dx, r.center().y), Align2::LEFT_CENTER, w::fmt_date(e.mtime * 1000), egui::FontId::proportional(12.0), pal.dim);
             }
-            if remote {
+            if show_perm {
                 ui.painter().text(pos2(px, r.center().y), Align2::LEFT_CENTER, sftp::fmt_mode(e.perm), egui::FontId::monospace(11.5), pal.faint);
             }
             if resp.clicked() {
@@ -897,11 +1052,11 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
             if resp.secondary_clicked() && !selected {
                 p.sel.clear();
                 p.sel.insert(e.path.clone());
+                p.anchor = Some(vi);
             }
-            let sel_items: Vec<Entry> = p.entries.iter().filter(|x| p.sel.contains(&x.path)).cloned().collect();
             resp.context_menu(|ui| {
                 ui.set_min_width(200.0);
-                let items = if sel_items.is_empty() { vec![e.clone()] } else { sel_items.clone() };
+                let items = if p.sel.contains(&e.path) { p.selected() } else { vec![e.clone()] };
                 if e.is_dir && ui.button("Open").clicked() {
                     out.push(PAct::Open(e.clone()));
                     ui.close();
@@ -954,8 +1109,8 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         }
     });
     // Keyboard: Delete, Backspace (up), F2, Enter.
-    if ui.rect_contains_pointer(full) && !ui.ctx().egui_wants_keyboard_input() {
-        let sel: Vec<Entry> = p.entries.iter().filter(|x| p.sel.contains(&x.path)).cloned().collect();
+    if active && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
+        let sel = p.selected();
         ui.input(|i| {
             if i.key_pressed(egui::Key::Delete) && !sel.is_empty() {
                 out.push(PAct::Delete(sel.clone()));
@@ -1020,16 +1175,26 @@ impl App {
             (l, Rect::from_min_size(pos2(l.right() + gap, content.top()), vec2(half, content.height())))
         };
 
+        let overlay = s.dialog.is_some() || s.editor.is_some() || !self.asks.is_empty() || egui::Popup::is_any_open(&ctx)
+            || self.v.confirm.is_some() || self.v.palette.is_some() || self.v.snippet_run.is_some()
+            || self.sync.dialog.is_some() || self.lock.dialog.is_some() || self.v.host_editor.is_some()
+            || self.v.group_editor.is_some() || self.v.ssh_import.is_some() || self.v.key_dialog.is_some()
+            || self.v.key_install.is_some() || self.v.snippet_editor.is_some() || self.v.pf_editor.is_some() || self.v.log_view.is_some();
+        if !s.files && !overlay {
+            pane_focus(ui, &mut s.remote_active, lrect, rrect);
+        }
+        // Enter can dismiss a path/filter field before the list processes keys.
+        let keyboard = !overlay && !ctx.egui_wants_keyboard_input() && s.local.path_edit.is_none() && s.remote.path_edit.is_none();
         let lacts = if s.files {
             Vec::new()
         } else {
             let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(lrect).layout(egui::Layout::top_down(egui::Align::Min)));
-            pane_ui(&mut lui, &pal, &mut s.local, false, true, &format!("l{}", tab_id), ready, None)
+            pane_ui(&mut lui, &pal, &mut s.local, false, true, &format!("l{}", tab_id), ready, None, keyboard && !s.remote_active)
         };
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rrect).layout(egui::Layout::top_down(egui::Align::Min)));
         let files_title = format!("Files on {}", s.title);
         let files = if s.files { Some((files_title.as_str(), s.clip.len())) } else { None };
-        let racts = pane_ui(&mut rui, &pal, &mut s.remote, true, ready, &format!("r{}", tab_id), true, files);
+        let racts = pane_ui(&mut rui, &pal, &mut s.remote, true, ready, &format!("r{}", tab_id), true, files, keyboard && (s.files || s.remote_active));
         for a in lacts {
             s.handle(false, a, &ctx);
         }
@@ -1400,7 +1565,12 @@ impl App {
                     });
                 });
                 ui.add_space(12.0);
-                if ed.asking && changed {
+                if ed.text == ed.original {
+                    ed.asking = false;
+                }
+                if ed.saving {
+                    ui.label("Saving…");
+                } else if ed.asking {
                     ui.horizontal(|ui| {
                         icons::show(ui, Icon::Alert, 15.0, pal.amber);
                         ui.label(egui::RichText::new("Discard your changes? They are not saved on the server.").size(13.0).color(pal.text));
@@ -1415,26 +1585,30 @@ impl App {
                     });
                 } else {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if w::primary(ui, &pal, Some(Icon::Check), "Save to server").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
-                            save = true;
+                        if ready {
+                            save = w::primary(ui, &pal, Some(Icon::Check), "Save to server").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                        } else if matches!(s.conn, SConn::Connecting(_)) {
+                            ui.label("Connecting…");
+                        } else {
+                            reconnect = w::primary(ui, &pal, Some(Icon::Refresh), "Reconnect").clicked();
                         }
-                        if w::ghost(ui, &pal, None, if changed { "Discard" } else { "Close" }).clicked() {
+                        if w::ghost(ui, &pal, None, if ed.text != ed.original { "Discard" } else { "Close" }).clicked() {
                             close_editor = true;
                         }
-                        ui.label(egui::RichText::new("Ctrl+S saves").size(11.5).color(pal.faint));
+                        if ready {
+                            ui.label(egui::RichText::new("Ctrl+S saves").size(11.5).color(pal.faint));
+                        }
                     });
                 }
             });
             // Closing with unsaved changes asks first.
-            if close_editor && changed && !discard {
-                ed.asking = true;
+            if close_editor && !discard && ed.guard_close() {
                 close_editor = false;
             }
-            if save && changed {
-                let (p, t) = (ed.path.clone(), ed.text.clone());
-                ed.original = ed.text.clone();
-                ed.asking = false;
-                s.send(Cmd::WriteText(p, t));
+            if save && !ed.asking && s.worker.is_some() {
+                if let Some(cmd) = ed.begin_save() {
+                    s.send(cmd);
+                }
             }
         }
         if close_editor || discard {
@@ -1444,7 +1618,93 @@ impl App {
             self.acts.push(crate::app::Act::Reconnect(tab_id));
         }
         if close {
-            self.acts.push(crate::app::Act::ForceClose(tab_id));
+            self.request_close(tab_id);
         }
     }
+}
+
+#[test]
+fn remote_listing_failure_preserves_only_valid_views() {
+    let mut p = Pane::default();
+    let mut notes = Vec::new();
+    p.listing_failed("/home".into(), "denied".into(), false, &mut notes);
+    assert_eq!(p.path, "/home");
+    assert!(p.error.contains("denied") && notes.is_empty());
+    p.error.clear();
+    p.sel.insert("/home/file".into());
+    p.anchor = Some(0);
+    p.loading = true;
+    p.listing_failed("/home".into(), "busy".into(), true, &mut notes);
+    assert!(p.loading && p.error.is_empty() && !p.sel.is_empty());
+    p.listing_failed("/private".into(), "denied".into(), false, &mut notes);
+    assert_eq!(p.path, "/home");
+    assert!(!p.loading && p.error.is_empty() && !p.sel.is_empty());
+    assert_eq!(notes.len(), 2);
+    p.listing_failed("/home".into(), "unavailable".into(), false, &mut notes);
+    assert!(p.error.contains("unavailable") && p.sel.is_empty() && p.anchor.is_none());
+}
+
+#[test]
+fn sftp_focus_stays_on_clicked_pane_until_switched() {
+    use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let left = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+    let right = left.translate(vec2(220.0, 0.0));
+    let mut remote = true;
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| pane_focus(ui, &mut remote, left, right));
+        output.textures_delta.clear();
+        remote
+    };
+    let click = |pressed| Event::PointerButton { pos: left.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(vec![]);
+    assert!(!frame(vec![Event::PointerMoved(left.center()), click(true)]));
+    assert!(!frame(vec![click(false), Event::PointerMoved(right.center())]));
+    assert!(frame(vec![Event::Key { key: Key::F6, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]));
+}
+
+#[test]
+fn file_selection_tracks_filter_and_dotfiles() {
+    let mut p = Pane::default();
+    for name in [".env", "main.rs", "notes.txt"] {
+        p.entries.push(Entry { name: name.into(), path: format!("/{}", name), is_dir: false, is_link: false, size: 0, perm: None, mtime: 0 });
+        p.sel.insert(format!("/{}", name));
+    }
+    p.anchor = Some(2);
+    assert_eq!(p.visible_rows(true), [1, 2]);
+    assert_eq!(p.selected().len(), 2);
+    assert!(p.anchor.is_none());
+    p.anchor = Some(1);
+    p.filter = "NOTES".into();
+    assert_eq!(p.visible_rows(true), [2]);
+    assert!(p.anchor.is_none());
+    assert_eq!(p.sel, HashSet::from(["/notes.txt".to_string()]));
+    p.filter = "missing".into();
+    assert!(p.visible_rows(true).is_empty());
+    p.filter.clear();
+    p.hidden = true;
+    assert_eq!(p.visible_rows(true), [0, 1, 2]);
+    assert!(p.selected().is_empty());
+}
+
+#[test]
+fn editor_saves_only_confirmed_text_and_retries_failures() {
+    let mut ed = Editor {
+        path: "/notes".into(), original: "old".into(), text: "draft".into(),
+        lang: crate::syntax::Lang::Plain, hl: None, asking: false, saving: false,
+    };
+    assert!(ed.begin_save().is_some());
+    assert!(ed.begin_save().is_none());
+    assert!(ed.guard_close() && !ed.asking);
+    ed.finish_save(Err("Connection interrupted".into()));
+    assert_eq!((&*ed.original, &*ed.text), ("old", "draft"));
+    assert!(ed.guard_close() && ed.asking);
+    let Some(Cmd::WriteText(_, snapshot)) = ed.begin_save() else { panic!("retry failed") };
+    ed.text.push('!');
+    ed.finish_save(Ok(snapshot));
+    assert_eq!((&*ed.original, &*ed.text), ("draft", "draft!"));
+    assert!(ed.guard_close());
+    let Some(Cmd::WriteText(_, snapshot)) = ed.begin_save() else { panic!("save failed") };
+    ed.finish_save(Ok(snapshot));
+    assert!(!ed.guard_close());
 }

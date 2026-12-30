@@ -3,6 +3,7 @@
 
 
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{Act, App, TabKind, TabState};
 use crate::conn::{Asker, Target};
@@ -39,9 +40,11 @@ impl Sel {
             (self.b, self.a)
         }
     }
-    fn contains(&self, row: i64, col: u16) -> bool {
+    fn intersects_cell(&self, row: i64, col: u16, cell: &vt100::Cell) -> bool {
         let (s, e) = self.ordered();
-        (row, col) >= s && (row, col) <= e
+        let first = col.saturating_sub(u16::from(cell.is_wide_continuation()));
+        let last = col + u16::from(cell.is_wide());
+        (row, last) >= s && (row, first) <= e
     }
 }
 
@@ -131,18 +134,36 @@ impl TermTab {
     }
 
     pub fn ssh(t: Target, host: Option<&Host>, s: &Settings, asker: Asker, ctx: &egui::Context) -> TermTab {
-        let sub = format!("{}{}{}", if t.username.is_empty() { String::new() } else { format!("{}@", t.username) }, t.address, if t.port == 22 { String::new() } else { format!(":{}", t.port) });
-        let mut tab = TermTab::blank(t.label.clone(), sub, s);
-        if let Some(h) = host {
-            tab.host_id = h.id.clone();
-            tab.scheme = h.color_scheme.clone();
-            tab.env = h.env.clone();
-            tab.startup = h.startup_command.clone();
-            tab.os = h.os.clone();
-        }
-        tab.target = Some(t);
+        let mut tab = TermTab::blank(String::new(), String::new(), s);
+        tab.configure_ssh(t, host);
         tab.spawn(s, asker, ctx);
         tab
+    }
+
+    fn configure_ssh(&mut self, t: Target, host: Option<&Host>) {
+        self.title = t.label.clone();
+        self.subtitle = format!("{}{}{}", if t.username.is_empty() { String::new() } else { format!("{}@", t.username) }, t.address, if t.port == 22 { String::new() } else { format!(":{}", t.port) });
+        if let Some(h) = host {
+            self.host_id = h.id.clone();
+            self.scheme = h.color_scheme.clone();
+            self.env = h.env.clone();
+            self.startup = h.startup_command.clone();
+            self.os = h.os.clone();
+        }
+        self.target = Some(t);
+    }
+
+    fn refresh_ssh(&mut self, db: &Db) -> Result<(), &'static str> {
+        if self.host_id.is_empty() {
+            return Ok(()); // Quick Connect has no saved profile.
+        }
+        self.target = None;
+        let h = db.host(&self.host_id).ok_or("This server was removed.")?;
+        if h.address.trim().is_empty() {
+            return Err("This server has no address yet.");
+        }
+        self.configure_ssh(Target::from_host(db, h), Some(h));
+        Ok(())
     }
 
     pub fn local(shell: &str, s: &Settings, ctx: &egui::Context) -> Result<TermTab, String> {
@@ -151,7 +172,7 @@ impl TermTab {
         tab.local = Some(shell.to_string());
         tab.backend = Some(term::spawn_local(shell, tab.cols, tab.rows, ctx.clone())?);
         tab.conn = Conn::Live;
-        tab.os = "windows".into();
+        tab.os = std::env::consts::OS.into();
         Ok(tab)
     }
 
@@ -180,7 +201,7 @@ impl TermTab {
         self.bytes = 0;
     }
 
-    pub fn reconnect(&mut self, s: &Settings, asker: Asker, ctx: &egui::Context) {
+    pub fn reconnect(&mut self, db: &Db, asker: Asker, ctx: &egui::Context) {
         self.backend = None;
         self.parser.process(b"\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
         if let Some(shell) = self.local.clone() {
@@ -191,8 +212,10 @@ impl TermTab {
                 }
                 Err(e) => self.conn = Conn::Failed(e),
             }
+        } else if let Err(reason) = self.refresh_ssh(db) {
+            self.conn = Conn::Failed(reason.into());
         } else {
-            self.spawn(s, asker, ctx);
+            self.spawn(&db.settings, asker, ctx);
         }
         self.focus_req = true;
     }
@@ -271,7 +294,7 @@ impl TermTab {
         let mut dirty = false;
         if self.local.is_some() && self.log.is_none() && self.conn == Conn::Live && !self.demo {
             self.start_log(db);
-            dirty = true;
+            dirty = self.log.is_some();
         }
         let Some(b) = &self.backend else { return dirty };
         let mut events = Vec::new();
@@ -376,7 +399,7 @@ impl TermTab {
             let cells: Vec<String> = (0..self.cols)
                 .map(|c| match s.cell(vr as u16, c) {
                     Some(cell) if cell.is_wide_continuation() => String::new(),
-                    Some(cell) if cell.has_contents() => cell.contents().to_string(),
+                    Some(cell) if cell.has_contents() => cell.contents().to_owned(),
                     _ => " ".to_string(),
                 })
                 .collect();
@@ -397,6 +420,7 @@ impl TermTab {
         for row in s.0..=e.0 {
             let Some((cells, wrapped)) = self.row_cells(row) else { continue };
             let c0 = if row == s.0 { s.1 as usize } else { 0 };
+            let c0 = lead_column(&cells, c0);
             let c1 = if row == e.0 { (e.1 as usize + 1).min(cells.len()) } else { cells.len() };
             let line: String = cells[c0.min(c1)..c1].concat();
             if row == e.0 || wrapped {
@@ -445,19 +469,20 @@ impl TermTab {
             return;
         }
         for (abs, line) in self.all_lines() {
-            let l = line.to_lowercase();
-            let chars: Vec<char> = l.chars().collect();
-            let qc: Vec<char> = q.chars().collect();
-            if qc.len() > chars.len() {
+            let lower = line.to_lowercase();
+            let mut hits = lower.match_indices(q.as_str()).peekable();
+            if hits.peek().is_none() {
                 continue;
             }
-            let mut i = 0;
-            while i + qc.len() <= chars.len() {
-                if chars[i..i + qc.len()] == qc[..] {
-                    self.find_hits.push((abs, i as u16, qc.len() as u16));
-                    i += qc.len();
-                } else {
-                    i += 1;
+            if line.is_ascii() {
+                self.find_hits.extend(hits.map(|(i, _)| (abs, i as u16, q.len() as u16)));
+                continue;
+            }
+            let Some((cells, _)) = self.row_cells(abs) else { continue };
+            let columns = find_columns(&cells, &lower);
+            for (i, _) in hits {
+                if let (Some(&(start, _)), Some(&(_, end))) = (columns.get(i), columns.get(i + q.len() - 1)) {
+                    self.find_hits.push((abs, start, end - start));
                 }
             }
         }
@@ -487,24 +512,53 @@ impl TermTab {
 
     fn word_at(&mut self, abs: i64, col: u16) -> Option<Sel> {
         let (cells, _) = self.row_cells(abs)?;
-        let is_word = |s: &str| {
+        let is_word = |i: usize| {
+            let s = &cells[lead_column(&cells, i)];
             let c = s.chars().next().unwrap_or(' ');
-            !(c.is_whitespace() || "\"'`()[]{}<>|,;".contains(c))
+            !(c.is_whitespace() || "\"'`()[]{}<>|,;".contains(c)
+                || egui::epaint::text::has_emoji_presentation(s) || s.ends_with('\u{20e3}'))
         };
-        let col = (col as usize).min(cells.len().saturating_sub(1));
-        if !is_word(&cells[col]) {
-            return Some(Sel { a: (abs, col as u16), b: (abs, col as u16) });
+        let col = lead_column(&cells, (col as usize).min(cells.len().saturating_sub(1)));
+        if !is_word(col) {
+            let last = col + usize::from(cells.get(col + 1).is_some_and(String::is_empty));
+            return Some(Sel { a: (abs, col as u16), b: (abs, last as u16) });
         }
         let mut s = col;
-        while s > 0 && (is_word(&cells[s - 1]) || cells[s - 1].is_empty()) {
+        while s > 0 && is_word(s - 1) {
             s -= 1;
         }
         let mut e = col;
-        while e + 1 < cells.len() && (is_word(&cells[e + 1]) || cells[e + 1].is_empty()) {
+        while e + 1 < cells.len() && is_word(e + 1) {
             e += 1;
         }
         Some(Sel { a: (abs, s as u16), b: (abs, e as u16) })
     }
+}
+
+// row_cells represents a continuation as "" and an ordinary blank as " ".
+fn lead_column(cells: &[String], col: usize) -> usize {
+    col.saturating_sub(usize::from(cells.get(col).is_some_and(String::is_empty)))
+}
+
+// Match offsets are UTF-8 bytes in the lowercased row. Map each byte to
+// the columns of its complete grapheme so highlighting can't split it.
+fn find_columns(cells: &[String], lower: &str) -> Vec<(u16, u16)> {
+    let mut columns = Vec::with_capacity(lower.len());
+    for (col, text) in cells.iter().enumerate() {
+        if columns.len() >= lower.len() {
+            break;
+        }
+        let wide = cells.get(col + 1).is_some_and(String::is_empty);
+        let end = col + if wide { 2 } else { 1 };
+        let bytes: usize = text.chars().flat_map(char::to_lowercase).map(char::len_utf8).sum();
+        columns.resize(columns.len() + bytes, (col as u16, end as u16));
+    }
+    for (offset, grapheme) in lower.grapheme_indices(true) {
+        let Some(span) = columns.get_mut(offset..offset + grapheme.len()) else { break };
+        let bounds = (span[0].0, span[span.len() - 1].1);
+        span.fill(bounds);
+    }
+    columns
 }
 
 fn copy(ctx: &egui::Context, text: String) {
@@ -576,6 +630,81 @@ fn keyword_marks(chars: &[char]) -> Vec<Option<u8>> {
     marks
 }
 
+struct PaintCell {
+    fg: Color32,
+    bg: Option<Color32>,
+    bold: bool,
+    italic: bool,
+    under: bool,
+    text: String,
+    wide: bool,
+    skip: bool,
+}
+
+impl PaintCell {
+    fn span(&self) -> usize {
+        if self.wide { 2 } else { 1 }
+    }
+}
+
+// Block and underline cover the visible glyph. Keep the PTY position for the bar and DSR.
+fn cursor_glyph(screen: &vt100::Screen) -> Option<(u16, u16, &vt100::Cell)> {
+    let (row, col) = screen.cursor_position();
+    let (rows, cols) = screen.size();
+    let visible = usize::from(row) + screen.scrollback();
+    if visible >= usize::from(rows.get()) {
+        return None;
+    }
+    let row = visible as u16;
+    // While a wrap is pending vt100 reports the column just beyond the right edge.
+    let mut col = col.min(cols.get() - 1);
+    if screen.cell(row, col)?.is_wide_continuation() {
+        col = col.saturating_sub(1);
+    }
+    Some((row, col, screen.cell(row, col)?))
+}
+
+// vt100 can spread one grapheme across several cells. Shape it together while
+// keeping every following glyph at its original terminal column.
+fn paint_unicode_run(cells: &[PaintCell], mut draw: impl FnMut(usize, usize, &str)) -> usize {
+    let first = &cells[0];
+    let mut run = String::new();
+    let mut cols = first.span();
+    while let Some(cell) = cells.get(cols) {
+        if cell.skip || cell.text.is_ascii() || cell.fg != first.fg || cell.bg != first.bg
+            || cell.bold != first.bold || cell.italic != first.italic || cell.under != first.under
+        {
+            break;
+        }
+        if run.is_empty() {
+            run.push_str(&first.text);
+        }
+        run.push_str(&cell.text);
+        cols += cell.span();
+    }
+    if run.is_empty() {
+        draw(0, cols, &first.text);
+        return cols;
+    }
+
+    // Only split where both the grapheme and the vt100 cell end.
+    let (mut start, mut col) = (0, 0);
+    let (mut byte_start, mut byte_end) = (0, 0);
+    for (offset, grapheme) in run.grapheme_indices(true) {
+        let end = offset + grapheme.len();
+        while byte_end < end {
+            byte_end += cells[col].text.len();
+            col += cells[col].span();
+        }
+        if byte_end == end {
+            draw(start, col - start, &run[byte_start..end]);
+            start = col;
+            byte_start = end;
+        }
+    }
+    cols
+}
+
 impl App {
     pub fn term_view(&mut self, ui: &mut Ui, idx: usize) {
         let tab_id = self.tabs[idx].id;
@@ -586,6 +715,7 @@ impl App {
         let snippets: Vec<(String, String, String)> = self.db.snippets.iter().map(|s| (s.id.clone(), s.label.clone(), s.script.clone())).collect();
         let host_exists = { if let TabKind::Term(t) = &self.tabs[idx].kind { self.db.host(&t.host_id).is_some() } else { false } };
         let mut acts: Vec<Act> = Vec::new();
+        let mut log_closed = false;
         let mut zoom: Option<f32> = None;
         let mut edit_host: Option<String> = None;
         let TabKind::Term(t) = &mut self.tabs[idx].kind else { return };
@@ -601,7 +731,40 @@ impl App {
             let p = ui.painter();
             p.line_segment([pos2(bar.left(), bar.bottom() - 0.5), pos2(bar.right(), bar.bottom() - 0.5)], Stroke::new(1.0, pal.border));
         }
-        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(16.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        // Lay out actions first so even a long route cannot push them out of the toolbar.
+        let mut info = bar.shrink2(vec2(16.0, 0.0));
+        let mut actions = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        {
+            let ui = &mut actions;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if w::icon_button(ui, &pal, Icon::Code, "Commands").clicked() {
+                t.side = !t.side;
+            }
+            if w::icon_button(ui, &pal, Icon::Search, "Find (Ctrl+Shift+F)").clicked() {
+                t.find_open = !t.find_open;
+            }
+            if t.local.is_none() && t.target.is_some() && w::icon_button(ui, &pal, Icon::Folder, "Browse this server's files").clicked() {
+                acts.push(Act::FilesFromTab(tab_id));
+            }
+            if w::icon_button(ui, &pal, Icon::Trash, "Clear scrollback").clicked() {
+                t.parser.screen_mut().clear_scrollback();
+                t.sel = None;
+            }
+            if t.state() == TabState::Down {
+                if w::button_sized(ui, &pal, w::Kind::Primary, Some(Icon::Refresh), "Reconnect", 28.0).clicked() {
+                    acts.push(Act::Reconnect(tab_id));
+                }
+            } else if t.state() == TabState::Live && w::icon_button(ui, &pal, Icon::Stop, "Disconnect").clicked() {
+                t.backend = None;
+                t.conn = Conn::Ended("Disconnected.".into());
+                // Dropping the backend also drops the receiver for its close event.
+                log_closed = t.log.is_some() || t.access.is_some();
+                t.finish_log(&mut self.db, "disconnected");
+            }
+        }
+        info.max.x = actions.min_rect().left() - ui.spacing().item_spacing.x;
+        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        bar_ui.set_clip_rect(info.intersect(ui.clip_rect()));
         {
             let ui = &mut bar_ui;
             let (dot, label) = match &t.conn {
@@ -613,12 +776,8 @@ impl App {
             w::status_pill(ui, label, dot);
             ui.add_space(4.0);
             let title_font = theme::semibold(13.5);
-            let title = w::elide(ui.painter(), &t.title, &title_font, (ui.available_width() * 0.4).max(120.0));
+            let title = w::elide(ui.painter(), &t.title, &title_font, ui.available_width() * 0.45);
             let l = ui.label(egui::RichText::new(&title).font(title_font).color(pal.text));
-            if title != t.title {
-                l.on_hover_text(&t.title);
-            }
-            ui.label(egui::RichText::new(&t.subtitle).size(12.5).color(pal.dim));
             // Jump servers this session goes through, nearest first: "via 10.0.4.5".
             let mut hops: Vec<&Target> = Vec::new();
             let mut j = t.target.as_ref().and_then(|x| x.jump.as_deref());
@@ -626,10 +785,19 @@ impl App {
                 hops.push(h);
                 j = h.jump.as_deref();
             }
-            if !hops.is_empty() {
+            let available = ui.available_width();
+            let endpoint_w = if hops.is_empty() { available } else { (available - ui.spacing().item_spacing.x) * 0.5 };
+            let subtitle = w::elide(ui.painter(), &t.subtitle, &egui::FontId::proportional(12.5), endpoint_w);
+            let endpoint = ui.label(egui::RichText::new(&subtitle).size(12.5).color(pal.dim));
+            if subtitle != t.subtitle {
+                endpoint.on_hover_text(&t.subtitle);
+            }
+            if !hops.is_empty() && ui.available_width() >= 48.0 {
                 hops.reverse();
                 let text = format!("via {}", hops.iter().map(|h| h.address.as_str()).collect::<Vec<_>>().join(" → "));
-                let g = ui.painter().layout_no_wrap(text, egui::FontId::proportional(11.5), pal.dim);
+                let font = egui::FontId::proportional(11.5);
+                let shown = w::elide(ui.painter(), &text, &font, ui.available_width() - 32.0);
+                let g = ui.painter().layout_no_wrap(shown, font, pal.dim);
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 32.0, 22.0), egui::Sense::hover());
                 ui.painter().rect(r, 11.0, pal.control, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
                 icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(r.left() + 13.0, r.center().y), egui::vec2(13.0, 13.0)), Icon::Layers, pal.accent);
@@ -637,41 +805,28 @@ impl App {
                 let tip = hops.iter().map(|h| format!("{}  ({}{}{})", h.label, if h.username.is_empty() { String::new() } else { format!("{}@", h.username) }, h.address, if h.port == 22 { String::new() } else { format!(":{}", h.port) })).collect::<Vec<_>>().join("\n");
                 resp.on_hover_text(format!("Connected through jump server:\n{}", tip));
             }
-            if let Some(fam) = crate::osicon::family(&t.os) {
-                let label = crate::osicon::name(fam);
-                let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), pal.dim);
+            let family = crate::osicon::family(&t.os);
+            let os = match family {
+                Some(fam) => crate::osicon::name(fam),
+                None => t.os.as_str(),
+            };
+            let os_w = w::badge_width(ui.painter(), os, false) + if family.is_some() { 16.0 } else { 0.0 };
+            let show_os = !os.is_empty() && os_w <= ui.available_width();
+            if !os.is_empty() && !show_os {
+                l.on_hover_text(format!("{}\n{}\n{}", t.title, t.subtitle, os));
+            } else if title != t.title {
+                l.on_hover_text(&t.title);
+            }
+            if let Some(fam) = family.filter(|_| show_os) {
+                let g = ui.painter().layout_no_wrap(os.to_string(), egui::FontId::proportional(11.5), pal.dim);
                 let (r, _) = ui.allocate_exact_size(egui::vec2(g.size().x + 32.0, 22.0), egui::Sense::hover());
                 ui.painter().rect(r, 11.0, pal.control, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
                 let mark = egui::Rect::from_center_size(egui::pos2(r.left() + 13.0, r.center().y), egui::vec2(13.0, 13.0));
                 crate::osicon::paint(ui.painter(), mark, fam, crate::osicon::color(fam), pal.control);
                 ui.painter().galley(egui::pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0), g, pal.dim);
-            } else if !t.os.is_empty() {
+            } else if show_os {
                 w::badge(ui, &t.os, pal.dim, pal.control, Some(pal.border), None);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if w::icon_button(ui, &pal, Icon::Code, "Commands").clicked() {
-                    t.side = !t.side;
-                }
-                if w::icon_button(ui, &pal, Icon::Search, "Find (Ctrl+Shift+F)").clicked() {
-                    t.find_open = !t.find_open;
-                }
-                if t.local.is_none() && t.target.is_some() && w::icon_button(ui, &pal, Icon::Folder, "Browse this server's files").clicked() {
-                    acts.push(Act::FilesFromTab(tab_id));
-                }
-                if w::icon_button(ui, &pal, Icon::Trash, "Clear scrollback").clicked() {
-                    t.parser.screen_mut().clear_scrollback();
-                    t.sel = None;
-                }
-                if t.state() == TabState::Down {
-                    if w::button_sized(ui, &pal, w::Kind::Primary, Some(Icon::Refresh), "Reconnect", 28.0).clicked() {
-                        acts.push(Act::Reconnect(tab_id));
-                    }
-                } else if t.state() == TabState::Live && w::icon_button(ui, &pal, Icon::Stop, "Disconnect").clicked() {
-                    t.backend = None;
-                    t.conn = Conn::Ended("Disconnected.".into());
-                }
-            });
         }
 
         // --- body ---
@@ -806,7 +961,7 @@ impl App {
             }
         } else {
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                if let Some(p) = resp.interact_pointer_pos() {
+                if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
                     let c = cell_at(p, sb);
                     t.sel = Some(Sel { a: c, b: c });
                     t.selecting = true;
@@ -829,8 +984,13 @@ impl App {
             }
             if t.selecting && resp.drag_stopped() {
                 t.selecting = false;
-                if t.sel.map(|s| s.a == s.b).unwrap_or(false) {
-                    t.sel = None;
+                if let Some(s) = t.sel.filter(|s| s.a == s.b) {
+                    let screen = t.parser.screen();
+                    let row = s.a.0 + screen.scrollback() as i64;
+                    let cell = u16::try_from(row).ok().and_then(|r| screen.cell(r, s.a.1));
+                    if !cell.is_some_and(|cell| cell.is_wide() || cell.is_wide_continuation()) {
+                        t.sel = None;
+                    }
                 }
                 if settings.copy_on_select {
                     let s = t.selection_text();
@@ -1063,21 +1223,10 @@ impl App {
                 chars.push(ch_);
             }
             let marks = if settings.keywords_highlighting { keyword_marks(&chars) } else { Vec::new() };
-            // Each cell: (fg, bg, bold, italic, underline)
-            struct C {
-                fg: Color32,
-                bg: Option<Color32>,
-                bold: bool,
-                italic: bool,
-                under: bool,
-                text: String,
-                wide: bool,
-                skip: bool,
-            }
-            let mut cells: Vec<C> = Vec::with_capacity(cols as usize);
+            let mut cells: Vec<PaintCell> = Vec::with_capacity(cols as usize);
             for c in 0..cols {
                 let Some(cell) = screen.cell(r, c) else {
-                    cells.push(C { fg: Color32::TRANSPARENT, bg: None, bold: false, italic: false, under: false, text: String::new(), wide: false, skip: true });
+                    cells.push(PaintCell { fg: Color32::TRANSPARENT, bg: None, bold: false, italic: false, under: false, text: String::new(), wide: false, skip: true });
                     continue;
                 };
                 let bold = cell.bold();
@@ -1097,7 +1246,7 @@ impl App {
                     }
                 }
                 if let Some(s) = t.sel {
-                    if s.contains(abs, c) {
+                    if s.intersects_cell(abs, c, cell) {
                         bgc = Some(sel_bg);
                     }
                 }
@@ -1107,13 +1256,13 @@ impl App {
                         fg = Color32::from_rgb(0x10, 0x10, 0x10);
                     }
                 }
-                cells.push(C {
+                cells.push(PaintCell {
                     fg,
                     bg: bgc,
                     bold,
                     italic: cell.italic(),
                     under: cell.underline(),
-                    text: if cell.has_contents() { cell.contents().to_string() } else { String::new() },
+                    text: if cell.has_contents() { cell.contents().to_owned() } else { String::new() },
                     wide: cell.is_wide(),
                     skip: cell.is_wide_continuation(),
                 });
@@ -1134,7 +1283,7 @@ impl App {
                     c += 1;
                 }
             }
-            // Text: runs of plain ASCII in one style; anything else is placed cell by cell.
+            // Text: runs of plain ASCII in one style, otherwise one grapheme at a time.
             let mut c = 0usize;
             while c < cells.len() {
                 let cell = &cells[c];
@@ -1165,21 +1314,21 @@ impl App {
                     }
                     c = e;
                 } else {
-                    let span = if cell.wide { 2.0 } else { 1.0 };
-                    let center = pos2(x + cw * span / 2.0, y + ch / 2.0);
-                    painter.text(center, Align2::CENTER_CENTER, &cell.text, f, cell.fg);
-                    if cell.under {
-                        painter.line_segment([pos2(x, y + ch - 2.0), pos2(x + cw * span, y + ch - 2.0)], Stroke::new(1.0, cell.fg));
-                    }
-                    c += 1;
+                    c += paint_unicode_run(&cells[c..], |offset, span, text| {
+                        let left = x + cw * offset as f32;
+                        let width = cw * span as f32;
+                        let center = pos2(left + width / 2.0, y + ch / 2.0);
+                        painter.text(center, Align2::CENTER_CENTER, text, f.clone(), cell.fg);
+                        if cell.under {
+                            painter.line_segment([pos2(left, y + ch - 2.0), pos2(left + width, y + ch - 2.0)], Stroke::new(1.0, cell.fg));
+                        }
+                    });
                 }
             }
         }
 
         // Cursor.
-        let (cr, cc) = screen.cursor_position();
-        let cvr = cr as i64 + sb;
-        if !screen.hide_cursor() && cvr >= 0 && cvr < rows as i64 && t.state() == TabState::Live {
+        if let Some((row, col, cell)) = cursor_glyph(screen).filter(|_| !screen.hide_cursor() && t.state() == TabState::Live) {
             let style = match screen.cursor_style() {
                 vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline => "underline",
                 vt100::CursorStyle::BlinkVerticalBar | vt100::CursorStyle::SteadyVerticalBar => "bar",
@@ -1195,26 +1344,29 @@ impl App {
                 let next = if since_input < 0.6 { 0.6 - since_input } else { 0.55 - (now % 0.55) };
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(next + 0.005));
             }
-            let x = origin.x + cc as f32 * cw;
-            let y = origin.y + cvr as f32 * ch;
-            let wide = screen.cell(cr, cc).map(|c| c.is_wide()).unwrap_or(false);
-            let rect = Rect::from_min_size(pos2(x, y), vec2(cw * if wide { 2.0 } else { 1.0 }, ch));
+            let x = origin.x + col as f32 * cw;
+            let y = origin.y + row as f32 * ch;
+            let rect = Rect::from_min_size(pos2(x, y), vec2(cw * if cell.is_wide() { 2.0 } else { 1.0 }, ch));
             let ccol = scheme::hex(sch.cursor);
             if !focused {
                 painter.rect_stroke(rect.shrink(0.5), 1.0, Stroke::new(1.0, ccol), StrokeKind::Inside);
             } else if on {
                 match style {
                     "bar" => {
-                        painter.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, ch)), 0.0, ccol);
+                        let bar_x = origin.x + (screen.cursor_position().1 as f32 * cw).min(cols as f32 * cw - 2.0);
+                        painter.rect_filled(Rect::from_min_size(pos2(bar_x, y), vec2(2.0, ch)), 0.0, ccol);
                     }
                     "underline" => {
                         painter.rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max), 0.0, ccol);
                     }
                     _ => {
                         painter.rect_filled(rect, 1.0, ccol);
-                        if let Some(cell) = screen.cell(cr, cc) {
-                            if cell.has_contents() {
-                                painter.text(pos2(x, y + ty), Align2::LEFT_TOP, cell.contents(), font.clone(), bg);
+                        if cell.has_contents() {
+                            let f = if cell.bold() { bfont.clone() } else { font.clone() };
+                            if cell.is_wide() {
+                                painter.text(rect.center(), Align2::CENTER_CENTER, cell.contents(), f, bg);
+                            } else {
+                                painter.text(pos2(x, y + ty), Align2::LEFT_TOP, cell.contents(), f, bg);
                             }
                         }
                     }
@@ -1358,6 +1510,9 @@ impl App {
             Conn::Live => {}
         }
 
+        if log_closed {
+            self.mark_dirty();
+        }
         if let Some(z) = zoom {
             let s = &mut self.db.settings.font_size;
             *s = if z == 0.0 { 14.0 } else { (*s + z).clamp(9.0, 28.0) };
@@ -1376,4 +1531,314 @@ fn overlay_card(ui: &mut Ui, pal: &Palette, rect: Rect, add: impl FnOnce(&mut Ui
     p.rect(rect, 14.0, pal.elevated, Stroke::new(1.0, pal.border_hi), StrokeKind::Inside);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(20.0)).layout(egui::Layout::top_down(egui::Align::Min)));
     add(&mut cui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLACK_FLAG: &str = "\u{1f3f4}";
+    const FLAG_TAGS: [&str; 3] = [
+        "\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", // gbeng
+        "\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}", // gbsct
+        "\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}", // gbwls
+    ];
+
+    #[test]
+    fn subdivision_flags_survive_byte_splits_copy_and_find() {
+        for tags in FLAG_TAGS {
+            let flag = format!("{BLACK_FLAG}{tags}");
+            let mut tab = TermTab::blank(String::new(), String::new(), &Settings::default());
+            for byte in BLACK_FLAG.bytes() {
+                tab.parser.process(&[byte]);
+            }
+            assert_eq!(tab.parser.screen().cell(0, 0).unwrap().contents(), BLACK_FLAG);
+            for byte in tags.bytes().chain([b'X']) {
+                tab.parser.process(&[byte]);
+            }
+            let screen = tab.parser.screen();
+            assert_eq!(screen.cursor_position(), (0, 3));
+            assert_eq!(screen.cell(0, 0).unwrap().contents(), flag);
+            assert_eq!(screen.cell(0, 2).unwrap().contents(), "X");
+            tab.sel = Some(Sel { a: (0, 0), b: (0, 2) });
+            assert_eq!(tab.selection_text(), format!("{flag}X"));
+            tab.find = flag;
+            tab.run_find();
+            assert_eq!(tab.find_hits, [(0, 0, 2)]);
+            tab.find = "x".into();
+            tab.run_find();
+            assert_eq!(tab.find_hits, [(0, 2, 1)]);
+        }
+    }
+
+    #[test]
+    fn emoji_use_two_columns_across_split_reads_and_cursor_reports() {
+        let emoji = ["😀", "👍🏿", "👩🏽‍💻", "🇮🇩", "🇯🇵", "❤️", "1️⃣", "🏴‍☠️", "👨‍👩‍👧‍👦", "🧑🏽‍🤝‍🧑🏾"];
+        let text = format!("\x1b[2;4H{}\x1b[6nX", emoji.concat());
+        for chunk in [1, 2, 7, 19, text.len()] {
+            let mut parser = term::new_parser(3, 40, 0);
+            for bytes in text.as_bytes().chunks(chunk) {
+                parser.process(bytes);
+            }
+            let screen = parser.screen();
+            for (index, expected) in emoji.iter().enumerate() {
+                let col = 3 + 2 * index as u16;
+                let cell = screen.cell(1, col).unwrap();
+                assert_eq!(cell.contents(), *expected, "chunk {chunk}, column {col}");
+                assert!(cell.is_wide());
+                assert!(screen.cell(1, col + 1).unwrap().is_wide_continuation());
+            }
+            assert_eq!(screen.cell(1, 23).unwrap().contents(), "X");
+            assert_eq!(screen.cursor_position(), (1, 24));
+            assert_eq!(parser.callbacks().replies.as_slice(), b"\x1b[2;24R");
+        }
+    }
+
+    #[test]
+    fn emoji_wrap_as_a_unit_at_the_right_edge() {
+        for emoji in ["👩🏽‍💻", "🇮🇩", "❤️", "1️⃣"] {
+            for prefix in ["123456", "1234567"] {
+                let mut parser = term::new_parser(3, 8, 0);
+                for byte in format!("{prefix}{emoji}X").bytes() {
+                    parser.process(&[byte]);
+                }
+                let screen = parser.screen();
+                let (row, col, x) = if prefix.len() == 6 { (0, 6, 0) } else { (1, 0, 2) };
+                assert_eq!(screen.cell(row, col).unwrap().contents(), emoji, "{prefix}{emoji}");
+                assert!(screen.cell(row, col + 1).unwrap().is_wide_continuation());
+                assert_eq!(screen.cell(1, x).unwrap().contents(), "X");
+                assert_eq!(screen.cursor_position(), (1, x + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn widening_at_the_margin_survives_scroll_and_overwrite() {
+        let mut p = term::new_parser(2, 8, 8);
+        p.process("\r\n1234567🇮🇩X".as_bytes());
+        assert_eq!(p.screen().contents(), "1234567\n🇮🇩X");
+        assert_eq!(p.screen().cursor_position(), (1, 3));
+        p.process("\x1b[2;1H中Q\x1b[1;8H❤️".as_bytes());
+        assert_eq!(p.screen().cell(1, 0).unwrap().contents(), "❤️");
+        assert!(p.screen().cell(1, 1).unwrap().is_wide_continuation());
+        assert_eq!(p.screen().cell(1, 2).unwrap().contents(), "Q");
+    }
+
+    #[test]
+    fn search_highlights_terminal_columns_and_whole_graphemes() {
+        let text = "AaX\r\nİ中e\u{301}👩🏽‍💻X🇮🇩X";
+        let mut tab = TermTab::demo("", "", "", text.as_bytes(), &Settings::default());
+        for (query, start, width) in [
+            ("i\u{307}", 0, 1),
+            ("中", 1, 2),
+            ("e", 3, 1),
+            ("👩🏽‍💻", 4, 2),
+            ("💻", 4, 2),
+            ("🇮🇩", 7, 2),
+            ("🇮🇩x", 7, 3),
+        ] {
+            tab.find = query.into();
+            tab.run_find();
+            assert_eq!(tab.find_hits, [(1, start, width)], "{query}");
+        }
+        tab.find = "x".into();
+        tab.run_find();
+        assert_eq!(tab.find_hits, [(0, 2, 1), (1, 6, 1), (1, 9, 1)]);
+    }
+
+    #[test]
+    fn cursor_uses_visible_wide_glyph_without_moving_the_pty() {
+        let mut p = term::new_parser(2, 8, 8);
+        p.process("old\r\npast\r\nA\x1b[1m😀\x1b[0mB\r\n\x1b[1;3H".as_bytes());
+        for offset in [0, 1] {
+            p.screen_mut().set_scrollback(offset);
+            let (row, col, cell) = cursor_glyph(p.screen()).unwrap();
+            assert_eq!((row, col), (offset as u16, 1));
+            assert!(cell.is_wide() && cell.bold());
+            assert_eq!(cell.contents(), "😀");
+            assert_eq!(p.screen().cursor_position(), (0, 2));
+        }
+        p.screen_mut().set_scrollback(2);
+        assert!(cursor_glyph(p.screen()).is_none());
+        p.screen_mut().set_scrollback(0);
+        p.process(b"\x1b[6n\x1b[1;4H");
+        assert_eq!(p.callbacks().replies.as_slice(), b"\x1b[1;3R");
+        let (row, col, cell) = cursor_glyph(p.screen()).unwrap();
+        assert_eq!((row, col, cell.contents()), (0, 3, "B"));
+        assert!(!cell.is_wide());
+    }
+
+    #[test]
+    fn cursor_stays_on_the_last_glyph_until_wrap() {
+        for (text, lead, glyph) in [("12345678", 7, "8"), ("123456🇮🇩", 6, "🇮🇩")] {
+            let mut p = term::new_parser(2, 8, 0);
+            p.process(text.as_bytes());
+            let (row, col, cell) = cursor_glyph(p.screen()).unwrap();
+            assert_eq!((row, col, cell.contents()), (0, lead, glyph));
+            assert_eq!(p.screen().cursor_position(), (0, 8));
+            p.process(b"X");
+            assert_eq!(p.screen().cursor_position(), (1, 1));
+        }
+    }
+
+    #[test]
+    fn wide_selections_copy_and_highlight_both_columns_in_either_direction() {
+        let mut tab = TermTab::demo("", "", "", "A😀B".as_bytes(), &Settings::default());
+        for (a, b, expected, highlighted) in [
+            (1, 1, "😀", 1..=2),
+            (2, 2, "😀", 1..=2),
+            (1, 2, "😀", 1..=2),
+            (2, 1, "😀", 1..=2),
+            (3, 2, "😀B", 1..=3),
+            (2, 3, "😀B", 1..=3),
+            (0, 1, "A😀", 0..=2),
+            (3, 3, "B", 3..=3),
+        ] {
+            let sel = Sel { a: (0, a), b: (0, b) };
+            tab.sel = Some(sel);
+            assert_eq!(tab.selection_text(), expected, "{a} -> {b}");
+            for col in 0..4 {
+                let cell = tab.parser.screen().cell(0, col).unwrap();
+                assert_eq!(sel.intersects_cell(0, col, cell), highlighted.contains(&col), "{a} -> {b}, column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn double_click_respects_emoji_and_cjk_word_boundaries() {
+        for emoji in ["😀", "👩🏽‍💻", "🇮🇩", "1️⃣"] {
+            let text = format!("abc{emoji}中文");
+            let mut tab = TermTab::demo("", "", "", text.as_bytes(), &Settings::default());
+            for (col, expected) in [(2, "abc"), (3, emoji), (4, emoji), (5, "中文"), (6, "中文"), (8, "中文")] {
+                tab.sel = tab.word_at(0, col);
+                assert_eq!(tab.selection_text(), expected, "{text}, column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_maps_wide_cells_in_scrollback() {
+        let text = format!("中X中X{}", "\r\n".repeat(33));
+        let mut settings = Settings::default();
+        settings.scrollback = 100;
+        let mut tab = TermTab::demo("", "", "", text.as_bytes(), &settings);
+        tab.find = "x".into();
+        tab.run_find();
+        assert_eq!(tab.find_hits, [(-2, 2, 1), (-2, 5, 1)]);
+    }
+
+    #[test]
+    fn mixed_flag_chunks_preserve_plain_and_pirate_flags() {
+        let text = format!("A{BLACK_FLAG}🏴‍☠️{BLACK_FLAG}{}{BLACK_FLAG}{}X", FLAG_TAGS[1], FLAG_TAGS[2]);
+        for chunk in [3, 7, 23, text.len()] {
+            let mut tab = TermTab::blank(String::new(), String::new(), &Settings::default());
+            for bytes in text.as_bytes().chunks(chunk) {
+                tab.parser.process(bytes);
+            }
+            tab.sel = Some(Sel { a: (0, 0), b: (0, 20) });
+            assert_eq!(tab.selection_text(), text);
+        }
+    }
+
+    #[test]
+    fn incomplete_and_literal_flag_tags_round_trip() {
+        let tags = FLAG_TAGS[0];
+        let marker = "\u{e007f}\u{e0065}";
+        let partial = &tags[..12];
+        let text = format!("{BLACK_FLAG}{marker}{BLACK_FLAG}{partial}{BLACK_FLAG}{tags}X{BLACK_FLAG}{partial}");
+        let mut tab = TermTab::demo("", "", "", text.as_bytes(), &Settings::default());
+        tab.sel = Some(Sel { a: (0, 0), b: (0, 8) });
+        assert_eq!(tab.selection_text(), text);
+    }
+
+    fn parsed_cells(text: &str) -> Vec<PaintCell> {
+        let mut parser = vt100::Parser::default();
+        parser.process(text.as_bytes());
+        let screen = parser.screen();
+        (0..screen.cursor_position().1).map(|col| {
+            let cell = screen.cell(0, col).unwrap();
+            PaintCell {
+                fg: Color32::WHITE, bg: None, bold: cell.bold(), italic: cell.italic(),
+                under: cell.underline(), text: cell.contents().to_owned(),
+                wide: cell.is_wide(), skip: cell.is_wide_continuation(),
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn joined_graphemes_preserve_terminal_columns() {
+        let parts = ["👩🏽‍💻", "🇮🇩", "🇯🇵", "क्ष", "中", "e\u{301}"];
+        let cells = parsed_cells(&(parts.concat() + "X"));
+        let mut expected = parts.into_iter();
+        let mut next = 0;
+        let cols = paint_unicode_run(&cells, |offset, span, text| {
+            assert_eq!(Some(text), expected.next());
+            assert_eq!(offset, next);
+            assert_eq!(span, parsed_cells(text).len());
+            next += span;
+        });
+        assert_eq!(expected.next(), None);
+        assert_eq!(cols, next);
+        assert_eq!(cells[cols].text, "X");
+    }
+
+    #[test]
+    fn graphemes_stop_at_style_and_selection_boundaries() {
+        // Model two independently styled cells, regardless of how the parser joins flags.
+        let mut cells = parsed_cells("ab");
+        cells[0].text = "🇮".into();
+        cells[1].text = "🇩".into();
+        cells[1].bold = true;
+        assert_eq!(paint_unicode_run(&cells, |_, _, text| assert_eq!(text, "🇮")), 1);
+        cells[1].bold = false;
+        cells[1].bg = Some(Color32::BLUE);
+        assert_eq!(paint_unicode_run(&cells, |_, _, text| assert_eq!(text, "🇮")), 1);
+    }
+
+    #[test]
+    fn idle_shell_without_logs_does_not_trigger_saves() {
+        let mut db = Db::default();
+        db.settings.session_logs = false;
+        let mut tab = TermTab::blank(String::new(), String::new(), &db.settings);
+        tab.local = Some("test".into());
+        tab.conn = Conn::Live;
+        for _ in 0..60 {
+            assert!(!tab.poll(&mut db, &mut Vec::new()));
+        }
+        assert!(db.logs.is_empty());
+    }
+
+    #[test]
+    fn retry_reloads_saved_server_and_keeps_quick_connect() {
+        let mut db = Db::default();
+        let mut h = Host::blank(0);
+        h.address = "old.example".into();
+        h.group = Some("group".into());
+        let mut tab = TermTab::blank(String::new(), String::new(), &db.settings);
+        tab.configure_ssh(Target::from_host(&db, &h), Some(&h));
+
+        db.groups.push(crate::model::Group { id: "group".into(), username: "deploy".into(), port: 2222, ..Default::default() });
+        h.address = "new.example".into();
+        h.label = "Updated".into();
+        h.startup_command = "pwd".into();
+        h.env.push(("LANG".into(), "C".into()));
+        h.color_scheme = "Nord".into();
+        db.hosts.push(h);
+        tab.refresh_ssh(&db).unwrap();
+        assert_eq!(tab.target.as_ref().unwrap().address, "new.example");
+        assert_eq!(tab.title, "Updated");
+        assert_eq!(tab.subtitle, "deploy@new.example:2222");
+        assert_eq!(tab.startup, "pwd");
+        assert_eq!(tab.env, db.hosts[0].env);
+        assert_eq!(tab.scheme, "Nord");
+
+        db.hosts.clear();
+        assert!(tab.refresh_ssh(&db).is_err());
+        assert!(tab.target.is_none());
+
+        let mut quick = TermTab::blank(String::new(), String::new(), &db.settings);
+        quick.configure_ssh(Target::quick("dev@quick.example", &db).unwrap(), None);
+        quick.refresh_ssh(&db).unwrap();
+        assert_eq!(quick.target.as_ref().unwrap().address, "quick.example");
+    }
 }

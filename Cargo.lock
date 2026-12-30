@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "octerm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
@@ -2942,6 +2942,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui",
+ "image",
  "keyring-core",
  "ml-kem",
  "png 0.17.16",
@@ -2956,6 +2957,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "twemoji-assets",
+ "unicode-segmentation",
  "ureq",
  "vt100",
  "windows-sys 0.59.0",
@@ -4672,6 +4675,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "twemoji-assets"
+version = "1.5.1+17.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6857896b4a287e70f8197ab8fb9d68b3c43bb7ae97595aceaf2d11c21b93d9e9"
+
+[[package]]
 name = "type-map"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4864,10 +4873,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vt100"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
 dependencies = [
  "itoa",
+ "unicode-properties",
  "unicode-width",
  "vte",
 ]

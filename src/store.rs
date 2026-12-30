@@ -46,6 +46,10 @@ pub fn db_path() -> PathBuf {
     data_dir().join("octerm.json")
 }
 
+pub fn rollback_path() -> PathBuf {
+    data_dir().join("octerm-before-restore.json")
+}
+
 pub fn logs_dir() -> PathBuf {
     let d = data_dir().join("logs");
     let _ = fs::create_dir_all(&d);
@@ -57,36 +61,64 @@ pub fn log_path(id: &str) -> PathBuf {
 }
 
 /// Load the database. With the app lock on, call it only once unlocked.
-pub fn load() -> Db {
-    let path = db_path();
-    let text = match crate::lock::read(&path) {
-        Ok(b) => b.map(|b| String::from_utf8_lossy(&b).to_string()),
-        Err(e) => {
-            // Locked or undecryptable: start empty; `save` refuses to write over it.
-            eprintln!("octerm: {}", e);
-            None
+pub fn load() -> Result<Db, String> {
+    load_from(&db_path(), &crate::sync::state_path())
+}
+
+fn load_from(path: &std::path::Path, sync: &std::path::Path) -> Result<Db, String> {
+    let Some(bytes) = crate::lock::read(path)? else {
+        // An empty database paired with a previous sync snapshot would delete remote items.
+        if sync.try_exists().map_err(|e| e.to_string())? {
+            return Err("octerm.json is missing but sync settings are present.".into());
         }
+        return Ok(Db::default());
     };
-    let mut db: Db = match text {
-        Some(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-            // Keep the unreadable file aside instead of overwriting it.
-            let _ = fs::copy(&path, path.with_extension("json.broken"));
-            eprintln!("octerm: could not read {}: {}", path.display(), e);
-            Db::default()
-        }),
-        None => Db::default(),
-    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !value["hosts"].is_array() {
+        return Err("The server list is missing or invalid.".into());
+    }
+    let mut db: Db = serde_json::from_value(value).map_err(|e| e.to_string())?;
     open_secrets(&mut db);
     db.version = 1;
-    db
+    Ok(db)
+}
+
+#[test]
+fn load_distinguishes_first_run_from_data_loss() {
+    let dir = std::env::temp_dir().join(crate::model::new_id("octerm-load"));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("octerm.json");
+    let sync = dir.join("sync.json");
+    assert!(load_from(&path, &sync).unwrap().hosts.is_empty());
+    fs::write(&sync, "{}").unwrap();
+    assert!(load_from(&path, &sync).is_err());
+    for corrupt in ["{", "{}", r#"{"hosts":null}"#] {
+        fs::write(&path, corrupt).unwrap();
+        assert!(load_from(&path, &sync).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+    }
+    fs::write(&path, r#"{"hosts":[]}"#).unwrap();
+    assert!(load_from(&path, &sync).unwrap().hosts.is_empty());
+    assert!(load_from(&dir, &sync).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 pub fn save(db: &Db) -> Result<(), String> {
+    save_to(db, &db_path())
+}
+
+fn save_to(db: &Db, path: &std::path::Path) -> Result<(), String> {
     let mut sealed = db.clone();
     seal_secrets(&mut sealed);
     let text = serde_json::to_string_pretty(&sealed).map_err(|e| e.to_string())?;
     // Sealed with the app password when it is on.
-    crate::lock::write(&db_path(), text.as_bytes())
+    crate::lock::write(path, text.as_bytes())
+}
+
+/// Keep unsaved edits too. Neither write uses the plain-text export format.
+pub fn restore(current: &Db, replacement: &Db) -> Result<(), String> {
+    save_to(current, &rollback_path()).map_err(|e| format!("Could not save the previous data: {e}"))?;
+    save(replacement).map_err(|e| format!("Could not restore the backup: {e}"))
 }
 
 fn seal_secrets(db: &mut Db) {
@@ -135,10 +167,32 @@ pub fn export_backup(db: &Db, path: &std::path::Path, include_secrets: bool) -> 
     fs::write(path, text).map_err(|e| e.to_string())
 }
 
-/// Read a backup written by `export_backup`.
+/// Read a JSON export or the protected local copy from the previous restore.
 pub fn read_backup(path: &std::path::Path) -> Result<Db, String> {
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut db: Db = serde_json::from_str(&text).map_err(|e| format!("not an Octerm backup: {}", e))?;
+    let bytes = crate::lock::read(path)?.ok_or("The backup file is missing.")?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("Not an Octerm backup: {e}"))?;
+    // Db supplies defaults for old installations, so deserializing alone even accepts {}.
+    if !matches!(value["version"].as_u64(), Some(1 | 2)) || !value["hosts"].is_array() || !value["keys"].is_array() || !value["settings"].is_object() {
+        return Err("Not a supported Octerm backup.".into());
+    }
+    let mut db: Db = serde_json::from_value(value).map_err(|e| format!("Not an Octerm backup: {e}"))?;
     open_secrets(&mut db);
     Ok(db)
+}
+
+#[test]
+fn backup_requires_an_octerm_export() {
+    let path = std::env::temp_dir().join(crate::model::new_id("octerm-backup"));
+    for invalid in ["{}", r#"{"hosts":[]}"#, r#"{"version":1,"other":[]}"#, r#"{"version":3,"hosts":[],"keys":[],"settings":{}}"#] {
+        fs::write(&path, invalid).unwrap();
+        assert!(read_backup(&path).is_err());
+    }
+    let mut db = Db::default();
+    export_backup(&db, &path, false).unwrap();
+    assert!(read_backup(&path).unwrap().hosts.is_empty());
+    db.version = 1;
+    db.hosts.push(crate::model::Host::blank(22));
+    export_backup(&db, &path, true).unwrap();
+    assert_eq!(read_backup(&path).unwrap().hosts.len(), 1);
+    fs::remove_file(path).unwrap();
 }

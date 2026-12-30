@@ -5,6 +5,8 @@
 //! face (the wordmark is vector artwork, see `brand`), and the terminal uses a system monospace font.
 
 use egui::{Color32, Context, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+use egui::epaint::text::{has_emoji_presentation, FontPriority, GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, RasterizedGlyph};
+use twemoji_assets::png::PngTwemojiAsset;
 
 pub const SIDEBAR_WIDTH: f32 = 248.0;
 
@@ -74,7 +76,7 @@ impl Palette {
             border_hi: rgb(0x2B3441),
             text: rgb(0xE6EDF3),
             dim: rgb(0x9AA6B4),
-            faint: rgb(0x5E6A79),
+            faint: rgb(0x8492A1),
             accent: rgb(0x3DDC97),
             accent_soft: rgb(0x0F2A20),
             on_accent: rgb(0x05140D),
@@ -88,7 +90,7 @@ impl Palette {
     }
 
     /// Light: warm paper surfaces (#F4F5F2 page, white cards, #DADDD6 hairlines), ink text
-    /// #14171C and a deep green #0F8A5F, the colours of the logo on a light background.
+    /// #14171C and a deep green #0E8059 for primary actions.
     pub fn light() -> Self {
         Palette {
             window: rgb(0xECEEE9),
@@ -101,8 +103,8 @@ impl Palette {
             border_hi: rgb(0xCDD1C8),
             text: rgb(0x14171C),
             dim: rgb(0x555B66),
-            faint: rgb(0x8A909A),
-            accent: rgb(0x0F8A5F),
+            faint: rgb(0x5D6370),
+            accent: rgb(0x0E8059),
             accent_soft: rgb(0xDDF1E7),
             on_accent: rgb(0xFFFFFF),
             selection: rgb(0xC9EAD9),
@@ -251,6 +253,59 @@ fn fonts_dir() -> std::path::PathBuf {
     std::path::Path::new(&windir).join("Fonts")
 }
 
+fn emoji_asset(cluster: &str) -> Option<&'static PngTwemojiAsset> {
+    // Twemoji's lookup reads at most ten scalars. Never render just a prefix.
+    if cluster.is_ascii() || cluster.chars().nth(10).is_some() {
+        return None;
+    }
+    if cluster.is_ascii() {
+        return None;
+    }
+    let joined = cluster.contains('\u{200d}');
+    if cluster.contains('\u{fe0e}') || !(joined || cluster.ends_with('\u{20e3}') || has_emoji_presentation(cluster)) {
+        return None;
+    }
+    // Twemoji omits VS16 on symbols, keycaps and a few joined sequences.
+    PngTwemojiAsset::from_emoji(cluster).or_else(|| {
+        let mut normalized = cluster.replace('\u{fe0f}', "");
+        if joined {
+            if let Some(asset) = PngTwemojiAsset::from_emoji(&normalized) {
+                return Some(asset);
+            }
+            normalized = normalized.split('\u{200d}').map(|part| {
+                if !has_emoji_presentation(part) && PngTwemojiAsset::from_emoji(part).is_some() {
+                    format!("{part}\u{fe0f}")
+                } else {
+                    part.to_owned()
+                }
+            }).collect::<Vec<_>>().join("\u{200d}");
+        }
+        PngTwemojiAsset::from_emoji(&normalized)
+    })
+}
+
+fn color_emoji(request: &GlyphRasterizerRequest<'_>) -> Option<RasterizedGlyph> {
+    let png = emoji_asset(request.cluster)?;
+    let mut pixels = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
+    // Resize premultiplied pixels so transparent edges don't darken small glyphs.
+    for pixel in pixels.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for c in &mut pixel.0[..3] {
+            *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+        }
+    }
+    let size = request.font_size_px.round().clamp(1.0, egui::epaint::text::MAX_GLYPH_SIZE as f32);
+    let scaled = image::imageops::resize(&pixels, size as u32, size as u32, image::imageops::FilterType::Triangle);
+    Some(RasterizedGlyph {
+        bitmap: GlyphBitmap {
+            image: egui::ColorImage::from_rgba_premultiplied([size as usize; 2], &scaled),
+            offset_px: egui::vec2(0.0, -(size * 0.85).round()),
+            is_color: true,
+        },
+        advance_px: size,
+    })
+}
+
 /// Load Inter, symbol fallbacks and the terminal face `mono` (a display name
 /// from `mono_font_names`). Returns true when a real bold face was found for the terminal.
 pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
@@ -264,14 +319,17 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
     put(&mut fonts, "inter-semi", FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")));
     let dir = fonts_dir();
     let load = |name: &str| std::fs::read(dir.join(name)).ok();
-    let mut fallback: Vec<String> = Vec::new();
-    if let Some(b) = load("segoeui.ttf") {
-        put(&mut fonts, "segoe", FontData::from_owned(b));
-        fallback.push("segoe".into());
-    }
-    if let Some(b) = load("seguisym.ttf") {
-        put(&mut fonts, "symbols", FontData::from_owned(b));
-        fallback.push("symbols".into());
+    // Share the font bytes across families and terminal font changes. CJK
+    // collections in particular can be tens of megabytes each.
+    static FALLBACKS: std::sync::OnceLock<Vec<FontData>> = std::sync::OnceLock::new();
+    let mut fallback = Vec::new();
+    let faces = FALLBACKS.get_or_init(|| {
+        crate::fontscan::fallbacks().iter().filter_map(|p| std::fs::read(p).ok().map(FontData::from_owned)).collect()
+    });
+    for (i, face) in faces.iter().enumerate() {
+        let name = format!("fallback-{i}");
+        put(&mut fonts, &name, face.clone());
+        fallback.push(name);
     }
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let builtin_mono = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
@@ -279,6 +337,7 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
         let mut v = vec![first.to_string()];
         v.extend(fallback.iter().cloned());
         v.extend(defaults.iter().cloned());
+        v.push("Hack".into()); // Box drawing characters on systems without symbol fonts.
         v
     };
     fonts.families.insert(FontFamily::Proportional, chain("inter"));
@@ -323,16 +382,48 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
     // ("normal") hinting also fits them horizontally, which squeezes and breaks letters such as
     // a, e and s apart at 100% display scale; no hinting at all turns them blurry.
     for fd in fonts.font_data.values_mut() {
-        let mut d = (**fd).clone();
+        let d = Arc::make_mut(fd);
         d.tweak.hinting_target = egui::epaint::text::HintingTarget::Smooth(egui::epaint::text::SmoothHinting { light: true, symmetric_rendering: false, preserve_linear_metrics: false });
-        *fd = Arc::new(d);
     }
     term.extend(fallback.iter().cloned());
     term_bold.extend(fallback.iter().cloned());
     fonts.families.insert(FontFamily::Name("term".into()), term);
     fonts.families.insert(FontFamily::Name("term-bold".into()), term_bold);
     ctx.set_fonts(fonts);
+    ctx.add_glyph_rasterizer(GlyphRasterizer::new("octerm::emoji", color_emoji).with_priority(FontPriority::Highest));
     has_bold
+}
+
+#[test]
+fn fallback_glyphs_reach_interface_and_both_terminal_faces() {
+    let ctx = Context::default();
+    install_fonts(&ctx, BUILTIN_MONO);
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        ui.fonts_mut(|fonts| {
+            for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("semibold".into()), FontFamily::Name("term".into()), FontFamily::Name("term-bold".into())] {
+                let font = egui::FontId::new(14.0, family);
+                assert!(fonts.has_glyphs(&font, "éΩЖ─│😀🚀"));
+                for sample in ["😀", "🇮🇩", "👩🏽‍💻", "👨‍👩‍👧‍👦", "👁️‍🗨️", "1️⃣", "1\u{20e3}", "❤️", "🏳️‍🌈", "🏳‍🌈"] {
+                    let galley = fonts.layout_no_wrap(sample.into(), font.clone(), Color32::WHITE);
+                    assert!(galley.rows[0].row.glyphs[0].is_color, "{sample} in {font:?}");
+                }
+                let plain = fonts.layout_no_wrap("A1#♥✔😀\u{fe0e}".into(), font.clone(), Color32::WHITE);
+                assert!(plain.rows[0].row.glyphs.iter().all(|g| !g.is_color));
+                for (name, sample) in [
+                    ("msyh.ttc", "中文日本語"),
+                    ("malgun.ttf", "한국어"),
+                    ("leelawui.ttf", "ไทย"),
+                    ("nirmala.ttc", "हबতత"),
+                    ("JetBrainsMonoNerdFontMono-Regular.ttf", ""),
+                ] {
+                    if crate::fontscan::fallbacks().iter().any(|p| p.file_name().is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))) {
+                        assert!(fonts.has_glyphs(&font, sample), "missing {sample} from {name} in {font:?}");
+                    }
+                }
+            }
+        });
+    });
+    output.textures_delta.clear();
 }
 
 /// Colour for a host tag. Well-known environment names get fixed hues, the rest a stable
