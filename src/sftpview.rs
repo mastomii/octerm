@@ -40,6 +40,28 @@ pub struct Pane {
     pub hidden: bool,
 }
 
+impl Pane {
+    fn visible_rows(&mut self, filter_changed: bool) -> Vec<usize> {
+        if filter_changed {
+            self.anchor = None;
+        }
+        let q = self.filter.to_lowercase();
+        let mut visible = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if (self.hidden || !e.name.starts_with('.')) && (q.is_empty() || e.name.to_lowercase().contains(&q)) {
+                visible.push(i);
+            } else {
+                self.sel.remove(&e.path);
+            }
+        }
+        visible
+    }
+
+    fn selected(&self) -> Vec<Entry> {
+        self.entries.iter().filter(|e| self.sel.contains(&e.path)).cloned().collect()
+    }
+}
+
 pub struct JobView {
     pub id: u64,
     pub label: String,
@@ -370,11 +392,11 @@ impl SftpTab {
                     }
                     if path != self.remote.path {
                         self.remote.sel.clear();
-                        self.remote.anchor = None;
                         self.remote.filter.clear();
                     }
                     self.remote.path = path;
                     self.remote.entries = entries;
+                    self.remote.anchor = None;
                     self.remote.loading = false;
                     self.remote.error.clear();
                     let paths: HashSet<String> = self.remote.entries.iter().map(|e| e.path.clone()).collect();
@@ -724,6 +746,10 @@ fn crumbs(path: &str, remote: bool) -> Vec<(String, String)> {
 fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, id: &str, other_ready: bool, files: Option<(&str, usize)>) -> Vec<PAct> {
     let mut out = Vec::new();
     let full = ui.max_rect();
+    let previous_filter = p.filter.clone();
+    let previous_hidden = p.hidden;
+    let mut transfer = false;
+    let mut delete = false;
     // Header: title + actions.
     ui.horizontal(|ui| {
         icons::show(ui, if remote { Icon::Server } else { Icon::Monitor }, 15.0, pal.accent);
@@ -734,31 +760,29 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         ui.label(egui::RichText::new(title).font(theme::semibold(13.5)).color(pal.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let sel: Vec<Entry> = p.entries.iter().filter(|e| p.sel.contains(&e.path)).cloned().collect();
+            let selected = ready && p.error.is_empty() && !p.sel.is_empty();
             if let Some((_, clip)) = files {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if w::button_sized(ui, pal, w::Kind::Primary, Some(Icon::Upload), "Upload", 28.0).on_hover_text("Choose files on this computer to upload here (or drop them on the window)").clicked() && ready {
                     out.push(PAct::UploadPick);
                 }
-                let dl = w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Download), "Download", 28.0).on_hover_text(if sel.is_empty() { "Select files or folders first" } else { "Save the selection on this computer" });
-                if dl.clicked() && !sel.is_empty() {
-                    out.push(PAct::Transfer(sel.clone()));
-                }
+                transfer = ui.add_enabled_ui(selected, |ui| w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Download), "Download", 28.0))
+                    .inner.on_hover_text("Save the selection on this computer").on_disabled_hover_text("Select files or folders first").clicked();
                 if clip > 0 && w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Copy), &format!("Paste {}", clip), 28.0).on_hover_text("Move the cut items into this folder").clicked() {
                     out.push(PAct::Paste);
                 }
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
-            } else if remote {
-                if w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Download), "Download", 28.0).on_hover_text("Copy the selection to the local folder").clicked() && !sel.is_empty() {
-                    out.push(PAct::Transfer(sel.clone()));
-                }
-            } else if w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Upload), "Upload", 28.0).on_hover_text("Copy the selection to the remote folder").clicked() && !sel.is_empty() && other_ready {
-                out.push(PAct::Transfer(sel.clone()));
+            } else {
+                let (icon, label, tip) = if remote {
+                    (Icon::Download, "Download", "Copy the selection to the local folder")
+                } else {
+                    (Icon::Upload, "Upload", "Copy the selection to the remote folder")
+                };
+                transfer = ui.add_enabled_ui(selected && other_ready, |ui| w::button_sized(ui, pal, w::Kind::Secondary, Some(icon), label, 28.0))
+                    .inner.on_hover_text(tip).clicked();
             }
-            if w::small_icon(ui, pal, Icon::Trash, "Delete selection").clicked() && !sel.is_empty() {
-                out.push(PAct::Delete(sel));
-            }
+            delete = ui.add_enabled_ui(selected, |ui| w::small_icon(ui, pal, Icon::Trash, "Delete selection")).inner.clicked();
             if w::small_icon(ui, pal, Icon::FolderPlus, "New folder").clicked() {
                 out.push(PAct::Mkdir);
             }
@@ -835,6 +859,16 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         }
         w::search_field(ui, pal, &mut p.filter, "Filter", ui.available_width(), &format!("{}-filter", id));
     });
+    // Resolve toolbar clicks after this frame's filter and dotfile toggle.
+    let visible = p.visible_rows(previous_hidden != p.hidden || previous_filter != p.filter);
+    if !p.sel.is_empty() {
+        if transfer {
+            out.push(PAct::Transfer(p.selected()));
+        }
+        if delete {
+            out.push(PAct::Delete(p.selected()));
+        }
+    }
     ui.add_space(8.0);
 
     // Column header.
@@ -877,14 +911,6 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         });
         return out;
     }
-    let q = p.filter.to_lowercase();
-    let visible: Vec<usize> = p
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| (p.hidden || !e.name.starts_with('.')) && (q.is_empty() || e.name.to_lowercase().contains(&q)))
-        .map(|(i, _)| i)
-        .collect();
     let mods = bui.input(|i| i.modifiers);
     egui::ScrollArea::vertical().id_salt((id, "list")).auto_shrink([false, false]).show_rows(&mut bui, ROW_H, visible.len() + 1, |ui, range| {
         for vi in range {
@@ -894,6 +920,7 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
                 let (r, resp) = ui.allocate_exact_size(vec2(w_, ROW_H), Sense::click());
                 if resp.clicked() {
                     p.sel.clear();
+                    p.anchor = None;
                 }
                 if visible.is_empty() {
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, if p.entries.is_empty() { "This folder is empty" } else { "Nothing matches the filter" }, egui::FontId::proportional(12.5), pal.faint);
@@ -953,11 +980,11 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
             if resp.secondary_clicked() && !selected {
                 p.sel.clear();
                 p.sel.insert(e.path.clone());
+                p.anchor = Some(vi);
             }
-            let sel_items: Vec<Entry> = p.entries.iter().filter(|x| p.sel.contains(&x.path)).cloned().collect();
             resp.context_menu(|ui| {
                 ui.set_min_width(200.0);
-                let items = if sel_items.is_empty() { vec![e.clone()] } else { sel_items.clone() };
+                let items = if p.sel.contains(&e.path) { p.selected() } else { vec![e.clone()] };
                 if e.is_dir && ui.button("Open").clicked() {
                     out.push(PAct::Open(e.clone()));
                     ui.close();
@@ -1011,7 +1038,7 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
     });
     // Keyboard: Delete, Backspace (up), F2, Enter.
     if ui.rect_contains_pointer(full) && !ui.ctx().egui_wants_keyboard_input() {
-        let sel: Vec<Entry> = p.entries.iter().filter(|x| p.sel.contains(&x.path)).cloned().collect();
+        let sel = p.selected();
         ui.input(|i| {
             if i.key_pressed(egui::Key::Delete) && !sel.is_empty() {
                 out.push(PAct::Delete(sel.clone()));
@@ -1512,6 +1539,30 @@ impl App {
             self.request_close(tab_id);
         }
     }
+}
+
+#[test]
+fn file_selection_tracks_filter_and_dotfiles() {
+    let mut p = Pane::default();
+    for name in [".env", "main.rs", "notes.txt"] {
+        p.entries.push(Entry { name: name.into(), path: format!("/{}", name), is_dir: false, is_link: false, size: 0, perm: None, mtime: 0 });
+        p.sel.insert(format!("/{}", name));
+    }
+    p.anchor = Some(2);
+    assert_eq!(p.visible_rows(true), [1, 2]);
+    assert_eq!(p.selected().len(), 2);
+    assert!(p.anchor.is_none());
+    p.anchor = Some(1);
+    p.filter = "NOTES".into();
+    assert_eq!(p.visible_rows(true), [2]);
+    assert!(p.anchor.is_none());
+    assert_eq!(p.sel, HashSet::from(["/notes.txt".to_string()]));
+    p.filter = "missing".into();
+    assert!(p.visible_rows(true).is_empty());
+    p.filter.clear();
+    p.hidden = true;
+    assert_eq!(p.visible_rows(true), [0, 1, 2]);
+    assert!(p.selected().is_empty());
 }
 
 #[test]
