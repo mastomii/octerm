@@ -222,7 +222,7 @@ pub fn read_log(path: &Path) -> Vec<u8> {
 
 /// The data files the lock covers, besides transcripts.
 fn data_files() -> Vec<PathBuf> {
-    vec![crate::store::db_path(), crate::sync::state_path()]
+    vec![crate::store::db_path(), crate::store::rollback_path(), crate::sync::state_path()]
 }
 
 fn transcripts(skip: &[String]) -> Vec<PathBuf> {
@@ -370,8 +370,22 @@ mod tests {
         unlock("third time").unwrap();
         disable("third time").unwrap();
 
+        let rollback = crate::store::rollback_path();
+        let mut current = crate::model::Db::default();
+        current.hosts.push(crate::model::Host::blank(22));
+        let replacement = crate::model::Db::default();
+        crate::store::save(&current).unwrap();
+        fs::create_dir(rollback.with_extension("tmp")).unwrap();
+        assert!(crate::store::restore(&current, &replacement).is_err());
+        assert_eq!(crate::store::load().unwrap().hosts.len(), 1);
+        fs::remove_dir(rollback.with_extension("tmp")).unwrap();
         enable_with("again and again", &[], 1000).unwrap();
+        crate::store::restore(&current, &replacement).unwrap();
+        assert!(crate::store::load().unwrap().hosts.is_empty());
+        assert!(fs::read(&rollback).unwrap().starts_with(MAGIC.as_bytes()));
+        assert_eq!(crate::store::read_backup(&rollback).unwrap().hosts.len(), 1);
         let aside = set_aside().unwrap();
+        assert!(aside.join(rollback.file_name().unwrap()).exists());
         assert!(!enabled() && !db.exists() && aside.join("lock.json").exists());
         std::env::remove_var("OCTERM_HOME");
         let _ = fs::remove_dir_all(&dir);

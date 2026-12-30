@@ -23,7 +23,7 @@ pub enum ConfirmAction {
     DeleteKnown(String),
     DeleteLog(String),
     ClearLogs,
-    RestoreBackup(std::path::PathBuf),
+    RestoreBackup(Box<crate::model::Db>),
     RemoveDevice(String),
     NewRecoveryKey,
     DiscardEdits(EditorKind),
@@ -401,14 +401,21 @@ impl App {
                 self.db.logs.retain(|l| l.ended == 0);
                 self.v.log_view = None;
             }
-            ConfirmAction::RestoreBackup(path) => match crate::store::read_backup(&path) {
-                Ok(db) => {
-                    self.forwards.stop_all();
-                    self.db = db;
-                    self.toast("Backup restored.", ToastKind::Success);
+            ConfirmAction::RestoreBackup(db) => {
+                if self.demo || self.lock.booting {
+                    return;
                 }
-                Err(e) => self.toast(e, ToastKind::Error),
-            },
+                if let Err(e) = crate::store::restore(&self.db, &db) {
+                    self.toast(e, ToastKind::Error);
+                    return;
+                }
+                self.forwards.stop_all();
+                self.db = *db;
+                self.local_saved();
+                self.sync_after_save(ctx.input(|i| i.time));
+                self.toast("Backup restored.", ToastKind::Success);
+                return;
+            }
         }
         self.mark_dirty();
     }

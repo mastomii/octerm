@@ -341,9 +341,13 @@ impl App {
             self.ctx.request_repaint_after(std::time::Duration::from_secs(30));
             return false;
         }
+        self.local_saved();
+        true
+    }
+
+    pub(crate) fn local_saved(&mut self) {
         self.save_failed = false;
         self.dirty = false;
-        true
     }
 
     pub fn tab_index(&self, id: u64) -> Option<usize> {

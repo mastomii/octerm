@@ -370,7 +370,17 @@ impl App {
         }
         if restore {
             if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                self.v.confirm = Some(Confirm::new("Restore this backup?", "The servers, keys, commands and settings in the backup replace everything currently saved.", "Restore", ConfirmAction::RestoreBackup(p)));
+                match crate::store::read_backup(&p) {
+                    Ok(db) => {
+                        let mut text = format!("{} servers, {} groups, {} keys, {} commands and {} tunnels. This replaces all current data and settings. A copy will be kept in octerm-before-restore.json.",
+                            db.hosts.len(), db.groups.len(), db.keys.len(), db.snippets.len(), db.port_forwards.len());
+                        if self.sync.state.is_some() {
+                            text.push_str(" Changes and deletions will sync to your other devices.");
+                        }
+                        self.v.confirm = Some(Confirm::new("Restore this backup?", &text, "Restore", ConfirmAction::RestoreBackup(Box::new(db))));
+                    }
+                    Err(e) => self.toast(e, ToastKind::Error),
+                }
             }
         }
     }
