@@ -57,6 +57,21 @@ pub struct SyncState {
 pub const TOKEN_DAYS: i64 = 30;
 
 impl SyncState {
+    /// Before the first connection can change recency, translate matching old snapshots.
+    /// A mismatched snapshot may represent a real unsynced edit and must stay untouched.
+    pub fn migrate_host_hashes(&mut self, db: &Db) -> bool {
+        let mut changed = false;
+        for h in db.hosts.iter().filter(|h| h.last_connected != 0) {
+            if let Some(saved) = self.hashes.get_mut(&format!("host/{}", h.id)) {
+                if *saved == item("host", &h.id, h).hash {
+                    *saved = host_item(h.clone()).hash;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn new(url: &str, device_id: &str, device_name: &str, token: &str, key: &Key) -> SyncState {
         SyncState {
             url: api::normalize_url(url),
@@ -150,10 +165,15 @@ fn item<T: Serialize>(kind: &'static str, id: &str, v: &T) -> Item {
 
 pub const KINDS: &[&str] = &["host", "group", "key", "known", "snippet", "forward", "access"];
 
+fn host_item(mut host: Host) -> Item {
+    host.last_connected = 0;
+    item("host", &host.id, &host)
+}
+
 /// Everything in `db` that syncs. Run-time fields (a forward's status) are left out.
 pub fn items(db: &Db) -> Vec<Item> {
     let mut v = Vec::new();
-    v.extend(db.hosts.iter().map(|x| item("host", &x.id, x)));
+    v.extend(db.hosts.iter().cloned().map(host_item));
     v.extend(db.groups.iter().map(|x| item("group", &x.id, x)));
     v.extend(db.keys.iter().map(|x| item("key", &x.id, x)));
     v.extend(db.known_hosts.iter().map(|x| item("known", &x.id, x)));
@@ -202,7 +222,14 @@ pub fn apply(db: &mut Db, changes: &[Change]) -> usize {
                     continue;
                 }
                 let r = match kind.as_str() {
-                    "host" => upsert_vec::<Host>(&mut db.hosts, id, json, |x| &x.id),
+                    "host" => {
+                        let last = db.host(id).map_or(0, |h| h.last_connected);
+                        let r = upsert_vec::<Host>(&mut db.hosts, id, json, |x| &x.id);
+                        if let Some(h) = db.hosts.iter_mut().find(|h| h.id == *id) {
+                            h.last_connected = last;
+                        }
+                        r
+                    }
                     "group" => upsert_vec::<Group>(&mut db.groups, id, json, |x| &x.id),
                     "key" => upsert_vec::<SshKey>(&mut db.keys, id, json, |x| &x.id),
                     "known" => upsert_vec::<KnownHost>(&mut db.known_hosts, id, json, |x| &x.id),
@@ -299,7 +326,12 @@ pub fn cycle(w: &Worker, key: &Key, local: &[Item], cursor: i64, hashes: &BTreeM
                 return Err(ApiError::Other("An item on the server could not be decrypted: this device has a different vault key.".into()));
             };
             let json = String::from_utf8_lossy(&plain).to_string();
-            let rhash = hash(&json);
+            // Older clients still send their own last_connected timestamp.
+            let rhash = if kind == "host" {
+                host_item(serde_json::from_str(&json).map_err(|e| ApiError::Other(format!("Invalid synced server: {e}")))?).hash
+            } else {
+                hash(&json)
+            };
             if lhash.as_deref() == Some(rhash.as_str()) {
                 hashes.insert(k, rhash);
             } else if !changed_here {

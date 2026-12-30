@@ -64,6 +64,23 @@ impl Dev {
 }
 
 #[test]
+fn legacy_host_snapshots_preserve_unsynced_edits() {
+    let mut db = Db::default();
+    let mut h = host("h1", "web");
+    h.last_connected = 123;
+    let mut state = SyncState::default();
+    state.hashes.insert("host/h1".into(), item("host", &h.id, &h).hash);
+    db.hosts.push(h);
+    db.hosts[0].port = 2222;
+    assert!(!state.migrate_host_hashes(&db));
+    db.hosts[0].port = 22;
+    assert!(state.migrate_host_hashes(&db));
+    db.hosts[0].last_connected = 456;
+    assert_eq!(state.hashes["host/h1"], items(&db)[0].hash);
+    assert!(!state.migrate_host_hashes(&db));
+}
+
+#[test]
 fn sync_end_to_end() {
     let Some(srv) = server() else {
         eprintln!("node not found: skipping sync_end_to_end");
@@ -120,6 +137,33 @@ fn sync_end_to_end() {
 
     a.sync().unwrap();
     assert!(a.db.host("h9").is_some(), "the laptop's host reaches the desk");
+
+    // An old snapshot and an ordinary connection on B must not overwrite an edit on A.
+    let laptop = b.db.hosts.iter_mut().find(|h| h.id == "h1").unwrap();
+    laptop.last_connected = 100;
+    b.state.hashes.insert("host/h1".into(), item("host", &laptop.id, laptop).hash);
+    assert!(b.state.migrate_host_hashes(&b.db));
+    assert_eq!(b.sync().unwrap(), (0, 0));
+    a.db.hosts.iter_mut().find(|h| h.id == "h1").unwrap().address = "new.example".into();
+    assert_eq!(a.sync().unwrap(), (0, 1));
+    b.db.hosts.iter_mut().find(|h| h.id == "h1").unwrap().last_connected = 200;
+    assert_eq!(b.sync().unwrap(), (1, 0));
+    assert_eq!(b.db.host("h1").unwrap().address, "new.example");
+    assert_eq!(b.db.host("h1").unwrap().last_connected, 200);
+    assert_eq!(a.sync().unwrap(), (0, 0));
+
+    // A legacy device still sends its own timestamp with a real edit.
+    let mut old = a.db.host("h1").unwrap().clone();
+    old.last_connected = 300;
+    old.label = "old-client-edit".into();
+    let legacy = item("host", &old.id, &old);
+    let out = cycle(&a.state.worker(), &fresh.key, &[legacy], a.state.cursor, &BTreeMap::from([("host/h1".into(), a.state.hashes["host/h1"].clone())])).unwrap();
+    assert_eq!(out.pushed, 1);
+    assert_eq!(b.sync().unwrap(), (1, 0));
+    assert_eq!(b.db.host("h1").unwrap().label, "old-client-edit");
+    assert_eq!(b.db.host("h1").unwrap().last_connected, 200);
+    assert_eq!(b.sync().unwrap(), (0, 0));
+    a.sync().unwrap();
 
     // The laptop's access log reaches the desk, sealed on the way.
     b.db.access.push(crate::model::Access {

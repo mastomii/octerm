@@ -284,8 +284,13 @@ impl App {
     pub fn after_load(&mut self) {
         // Transcripts left plain by a crash while the lock was on.
         crate::lock::seal_logs(&[]);
-        if let Some(st) = self.sync.state.as_ref() {
+        if let Some(st) = self.sync.state.as_mut() {
             crate::access::set_device(&st.device_id, &st.device_name);
+            if st.migrate_host_hashes(&self.db) {
+                if let Err(e) = crate::sync::save_state(st) {
+                    self.sync.error = format!("Could not save sync progress: {e}");
+                }
+            }
         }
         if crate::access::close_stale(&mut self.db) {
             self.mark_dirty();
