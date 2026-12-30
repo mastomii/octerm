@@ -309,11 +309,12 @@ impl App {
         fui.horizontal(|ui| {
             ui.add_space(10.0);
             let live = self.tabs.iter().filter(|t| t.state() == TabState::Live).count();
-            let dot = if live > 0 { pal.green } else { pal.faint };
-            let (dr, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-            ui.painter().circle_filled(dr.center(), 3.5, dot);
-            let txt = if live == 0 { "Offline".to_string() } else { format!("{} live session{}", live, if live == 1 { "" } else { "s" }) };
-            ui.label(egui::RichText::new(txt).size(12.0).color(pal.faint));
+            if live > 0 {
+                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 3.5, pal.green);
+                let txt = format!("{} live session{}", live, if live == 1 { "" } else { "s" });
+                ui.label(egui::RichText::new(txt).size(12.0).color(pal.dim));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dark = self.dark;
                 if w::small_icon(ui, &pal, if dark { Icon::Sun } else { Icon::Moon }, if dark { "Light theme" } else { "Dark theme" }).clicked() {
