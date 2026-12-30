@@ -51,6 +51,90 @@ struct Log {
     file: Option<crate::lock::LogWriter>,
 }
 
+// vt100 stores at most 22 UTF-8 bytes in a cell. These three 28-byte flags
+// share the same two-column base. Store just their suffixes as CANCEL + e/s/w.
+const BLACK_FLAG: &str = "\u{1f3f4}";
+const CANCEL_TAG: &str = "\u{e007f}";
+const FLAG_TAGS: [(&str, &str); 3] = [
+    ("\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", "\u{e007f}\u{e0065}"), // gbeng
+    ("\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}", "\u{e007f}\u{e0073}"), // gbsct
+    ("\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}", "\u{e007f}\u{e0077}"), // gbwls
+];
+
+#[derive(Default)]
+struct FlagInput {
+    base: usize,
+    tags: Vec<u8>,
+}
+
+impl FlagInput {
+    fn process(&mut self, parser: &mut Parser, bytes: &[u8]) {
+        let flag = BLACK_FLAG.as_bytes();
+        if self.base == 0 && !bytes.contains(&flag[0]) {
+            parser.process(bytes);
+            return;
+        }
+        let mut start = 0;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if self.base == flag.len() {
+                // The base has already been sent. Buffer only a matching suffix
+                // (at most 24 bytes), even when a read splits a UTF-8 scalar.
+                self.tags.push(byte);
+                if let Some((full, short)) = FLAG_TAGS.iter().find(|(full, _)| full.as_bytes().starts_with(&self.tags)) {
+                    if self.tags.len() == full.len() {
+                        parser.process(short.as_bytes());
+                        self.tags.clear();
+                        self.base = 0;
+                    }
+                    start = i + 1;
+                    continue;
+                }
+                // Escape a literal CANCEL after a black flag to avoid aliasing
+                // malformed input with one of our internal markers.
+                if self.tags == CANCEL_TAG.as_bytes() {
+                    parser.process(CANCEL_TAG.as_bytes());
+                }
+                self.tags.pop();
+                parser.process(&self.tags);
+                self.base = 0;
+                self.tags.clear();
+            }
+            self.base = if byte == flag[self.base] { self.base + 1 } else { usize::from(byte == flag[0]) };
+            if self.base == flag.len() {
+                parser.process(&bytes[start..=i]);
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            parser.process(&bytes[start..]);
+        }
+    }
+
+    fn finish(&mut self, parser: &mut Parser) {
+        parser.process(&self.tags);
+        self.tags.clear();
+        self.base = 0;
+    }
+}
+
+fn expand_flags(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() < BLACK_FLAG.len() + CANCEL_TAG.len() || !text.contains(BLACK_FLAG) {
+        return text.into();
+    }
+    let mut parts = text.split(BLACK_FLAG);
+    let mut out = parts.next().unwrap().to_owned();
+    for part in parts {
+        out.push_str(BLACK_FLAG);
+        if let Some((full, short)) = FLAG_TAGS.iter().find(|(_, short)| part.starts_with(*short)) {
+            out.push_str(full);
+            out.push_str(&part[short.len()..]);
+        } else {
+            out.push_str(part.strip_prefix(CANCEL_TAG).filter(|s| s.starts_with(CANCEL_TAG)).unwrap_or(part));
+        }
+    }
+    out.into()
+}
+
 pub struct TermTab {
     pub title: String,
     pub subtitle: String,
@@ -59,6 +143,7 @@ pub struct TermTab {
     pub local: Option<String>,
     backend: Option<Backend>,
     pub parser: Parser,
+    flags: FlagInput,
     pub conn: Conn,
     pub cols: u16,
     pub rows: u16,
@@ -100,6 +185,7 @@ impl TermTab {
             local: None,
             backend: None,
             parser: term::new_parser(32, 120, s.scrollback as usize),
+            flags: FlagInput::default(),
             conn: Conn::Connecting("Starting…".into()),
             cols: 120,
             rows: 32,
@@ -179,7 +265,8 @@ impl TermTab {
         tab.conn = Conn::Live;
         tab.demo = true;
         tab.os = os.into();
-        tab.parser.process(bytes);
+        tab.flags.process(&mut tab.parser, bytes);
+        tab.flags.finish(&mut tab.parser);
         tab
     }
 
@@ -201,6 +288,7 @@ impl TermTab {
 
     pub fn reconnect(&mut self, db: &Db, asker: Asker, ctx: &egui::Context) {
         self.backend = None;
+        self.flags.finish(&mut self.parser);
         self.parser.process(b"\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
         if let Some(shell) = self.local.clone() {
             match term::spawn_local(&shell, self.cols, self.rows, ctx.clone()) {
@@ -357,16 +445,18 @@ impl TermTab {
                     if let Some(f) = self.log.as_mut().and_then(|l| l.file.as_mut()) {
                         f.write(&d);
                     }
-                    self.parser.process(&d);
+                    self.flags.process(&mut self.parser, &d);
                     let replies = std::mem::take(&mut self.parser.callbacks_mut().replies);
                     self.send(&replies);
                 }
                 TEvent::Closed(why) => {
+                    self.flags.finish(&mut self.parser);
                     self.conn = Conn::Ended(if why.is_empty() { "The session ended.".into() } else { why });
                     self.finish_log(db, "closed");
                     dirty = true;
                 }
                 TEvent::Failed(why) => {
+                    self.flags.finish(&mut self.parser);
                     notes.push((format!("{}: {}", self.title, why), ToastKind::Error));
                     self.conn = Conn::Failed(why);
                     self.finish_log(db, "failed");
@@ -397,7 +487,7 @@ impl TermTab {
             let cells: Vec<String> = (0..self.cols)
                 .map(|c| match s.cell(vr as u16, c) {
                     Some(cell) if cell.is_wide_continuation() => String::new(),
-                    Some(cell) if cell.has_contents() => cell.contents().to_string(),
+                    Some(cell) if cell.has_contents() => expand_flags(cell.contents()).into_owned(),
                     _ => " ".to_string(),
                 })
                 .collect();
@@ -466,7 +556,7 @@ impl TermTab {
             return;
         }
         for (abs, line) in self.all_lines() {
-            let l = line.to_lowercase();
+            let l = expand_flags(&line).to_lowercase();
             let chars: Vec<char> = l.chars().collect();
             let qc: Vec<char> = q.chars().collect();
             if qc.len() > chars.len() {
@@ -1207,7 +1297,7 @@ impl App {
                     bold,
                     italic: cell.italic(),
                     under: cell.underline(),
-                    text: if cell.has_contents() { cell.contents().to_string() } else { String::new() },
+                    text: if cell.has_contents() { expand_flags(cell.contents()).into_owned() } else { String::new() },
                     wide: cell.is_wide(),
                     skip: cell.is_wide_continuation(),
                 });
@@ -1310,7 +1400,7 @@ impl App {
                         painter.rect_filled(rect, 1.0, ccol);
                         if let Some(cell) = screen.cell(cr, cc) {
                             if cell.has_contents() {
-                                painter.text(pos2(x, y + ty), Align2::LEFT_TOP, cell.contents(), font.clone(), bg);
+                                painter.text(pos2(x, y + ty), Align2::LEFT_TOP, expand_flags(cell.contents()), font.clone(), bg);
                             }
                         }
                     }
@@ -1480,6 +1570,53 @@ fn overlay_card(ui: &mut Ui, pal: &Palette, rect: Rect, add: impl FnOnce(&mut Ui
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subdivision_flags_survive_byte_splits_copy_and_find() {
+        for (tags, _) in FLAG_TAGS {
+            let flag = format!("{BLACK_FLAG}{tags}");
+            let mut tab = TermTab::blank(String::new(), String::new(), &Settings::default());
+            for byte in BLACK_FLAG.bytes() {
+                tab.flags.process(&mut tab.parser, &[byte]);
+            }
+            assert_eq!(tab.parser.screen().cell(0, 0).unwrap().contents(), BLACK_FLAG);
+            for byte in tags.bytes().chain([b'X']) {
+                tab.flags.process(&mut tab.parser, &[byte]);
+            }
+            let screen = tab.parser.screen();
+            assert_eq!(screen.cursor_position(), (0, 3));
+            assert_eq!(expand_flags(screen.cell(0, 0).unwrap().contents()), flag);
+            assert_eq!(screen.cell(0, 2).unwrap().contents(), "X");
+            tab.sel = Some(Sel { a: (0, 0), b: (0, 2) });
+            assert_eq!(tab.selection_text(), format!("{flag}X"));
+            tab.find = flag;
+            tab.run_find();
+            assert_eq!(tab.find_hits.len(), 1);
+        }
+    }
+
+    #[test]
+    fn mixed_flag_chunks_preserve_plain_and_pirate_flags() {
+        let text = format!("A{BLACK_FLAG}🏴‍☠️{BLACK_FLAG}{}{BLACK_FLAG}{}X", FLAG_TAGS[1].0, FLAG_TAGS[2].0);
+        for chunk in [3, 7, 23, text.len()] {
+            let mut tab = TermTab::blank(String::new(), String::new(), &Settings::default());
+            for bytes in text.as_bytes().chunks(chunk) {
+                tab.flags.process(&mut tab.parser, bytes);
+            }
+            tab.sel = Some(Sel { a: (0, 0), b: (0, 20) });
+            assert_eq!(tab.selection_text(), text);
+        }
+    }
+
+    #[test]
+    fn only_complete_subdivision_flags_are_compacted() {
+        let (tags, marker) = FLAG_TAGS[0];
+        let partial = &tags[..12];
+        let text = format!("{BLACK_FLAG}{marker}{BLACK_FLAG}{partial}{BLACK_FLAG}{tags}X{BLACK_FLAG}{partial}");
+        let mut tab = TermTab::demo("", "", "", text.as_bytes(), &Settings::default());
+        tab.sel = Some(Sel { a: (0, 0), b: (0, 8) });
+        assert_eq!(tab.selection_text(), text);
+    }
 
     fn parsed_cells(text: &str) -> Vec<PaintCell> {
         let mut parser = vt100::Parser::default();
