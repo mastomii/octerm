@@ -40,9 +40,11 @@ impl Sel {
             (self.b, self.a)
         }
     }
-    fn contains(&self, row: i64, col: u16) -> bool {
+    fn intersects_cell(&self, row: i64, col: u16, cell: &vt100::Cell) -> bool {
         let (s, e) = self.ordered();
-        (row, col) >= s && (row, col) <= e
+        let first = col.saturating_sub(u16::from(cell.is_wide_continuation()));
+        let last = col + u16::from(cell.is_wide());
+        (row, last) >= s && (row, first) <= e
     }
 }
 
@@ -418,6 +420,7 @@ impl TermTab {
         for row in s.0..=e.0 {
             let Some((cells, wrapped)) = self.row_cells(row) else { continue };
             let c0 = if row == s.0 { s.1 as usize } else { 0 };
+            let c0 = lead_column(&cells, c0);
             let c1 = if row == e.0 { (e.1 as usize + 1).min(cells.len()) } else { cells.len() };
             let line: String = cells[c0.min(c1)..c1].concat();
             if row == e.0 || wrapped {
@@ -509,24 +512,32 @@ impl TermTab {
 
     fn word_at(&mut self, abs: i64, col: u16) -> Option<Sel> {
         let (cells, _) = self.row_cells(abs)?;
-        let is_word = |s: &str| {
+        let is_word = |i: usize| {
+            let s = &cells[lead_column(&cells, i)];
             let c = s.chars().next().unwrap_or(' ');
-            !(c.is_whitespace() || "\"'`()[]{}<>|,;".contains(c))
+            !(c.is_whitespace() || "\"'`()[]{}<>|,;".contains(c)
+                || egui::epaint::text::has_emoji_presentation(s) || s.ends_with('\u{20e3}'))
         };
-        let col = (col as usize).min(cells.len().saturating_sub(1));
-        if !is_word(&cells[col]) {
-            return Some(Sel { a: (abs, col as u16), b: (abs, col as u16) });
+        let col = lead_column(&cells, (col as usize).min(cells.len().saturating_sub(1)));
+        if !is_word(col) {
+            let last = col + usize::from(cells.get(col + 1).is_some_and(String::is_empty));
+            return Some(Sel { a: (abs, col as u16), b: (abs, last as u16) });
         }
         let mut s = col;
-        while s > 0 && (is_word(&cells[s - 1]) || cells[s - 1].is_empty()) {
+        while s > 0 && is_word(s - 1) {
             s -= 1;
         }
         let mut e = col;
-        while e + 1 < cells.len() && (is_word(&cells[e + 1]) || cells[e + 1].is_empty()) {
+        while e + 1 < cells.len() && is_word(e + 1) {
             e += 1;
         }
         Some(Sel { a: (abs, s as u16), b: (abs, e as u16) })
     }
+}
+
+// row_cells represents a continuation as "" and an ordinary blank as " ".
+fn lead_column(cells: &[String], col: usize) -> usize {
+    col.saturating_sub(usize::from(cells.get(col).is_some_and(String::is_empty)))
 }
 
 // Match offsets are UTF-8 bytes in the lowercased row. Map each byte to
@@ -933,7 +944,7 @@ impl App {
             }
         } else {
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                if let Some(p) = resp.interact_pointer_pos() {
+                if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
                     let c = cell_at(p, sb);
                     t.sel = Some(Sel { a: c, b: c });
                     t.selecting = true;
@@ -956,8 +967,13 @@ impl App {
             }
             if t.selecting && resp.drag_stopped() {
                 t.selecting = false;
-                if t.sel.map(|s| s.a == s.b).unwrap_or(false) {
-                    t.sel = None;
+                if let Some(s) = t.sel.filter(|s| s.a == s.b) {
+                    let screen = t.parser.screen();
+                    let row = s.a.0 + screen.scrollback() as i64;
+                    let cell = u16::try_from(row).ok().and_then(|r| screen.cell(r, s.a.1));
+                    if !cell.is_some_and(|cell| cell.is_wide() || cell.is_wide_continuation()) {
+                        t.sel = None;
+                    }
                 }
                 if settings.copy_on_select {
                     let s = t.selection_text();
@@ -1213,7 +1229,7 @@ impl App {
                     }
                 }
                 if let Some(s) = t.sel {
-                    if s.contains(abs, c) {
+                    if s.intersects_cell(abs, c, cell) {
                         bgc = Some(sel_bg);
                     }
                 }
@@ -1610,6 +1626,41 @@ mod tests {
         tab.find = "x".into();
         tab.run_find();
         assert_eq!(tab.find_hits, [(0, 2, 1), (1, 6, 1), (1, 9, 1)]);
+    }
+
+    #[test]
+    fn wide_selections_copy_and_highlight_both_columns_in_either_direction() {
+        let mut tab = TermTab::demo("", "", "", "A😀B".as_bytes(), &Settings::default());
+        for (a, b, expected, highlighted) in [
+            (1, 1, "😀", 1..=2),
+            (2, 2, "😀", 1..=2),
+            (1, 2, "😀", 1..=2),
+            (2, 1, "😀", 1..=2),
+            (3, 2, "😀B", 1..=3),
+            (2, 3, "😀B", 1..=3),
+            (0, 1, "A😀", 0..=2),
+            (3, 3, "B", 3..=3),
+        ] {
+            let sel = Sel { a: (0, a), b: (0, b) };
+            tab.sel = Some(sel);
+            assert_eq!(tab.selection_text(), expected, "{a} -> {b}");
+            for col in 0..4 {
+                let cell = tab.parser.screen().cell(0, col).unwrap();
+                assert_eq!(sel.intersects_cell(0, col, cell), highlighted.contains(&col), "{a} -> {b}, column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn double_click_respects_emoji_and_cjk_word_boundaries() {
+        for emoji in ["😀", "👩🏽‍💻", "🇮🇩", "1️⃣"] {
+            let text = format!("abc{emoji}中文");
+            let mut tab = TermTab::demo("", "", "", text.as_bytes(), &Settings::default());
+            for (col, expected) in [(2, "abc"), (3, emoji), (4, emoji), (5, "中文"), (6, "中文"), (8, "中文")] {
+                tab.sel = tab.word_at(0, col);
+                assert_eq!(tab.selection_text(), expected, "{text}, column {col}");
+            }
+        }
     }
 
     #[test]
