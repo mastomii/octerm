@@ -3,6 +3,7 @@
 
 
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{Act, App, TabKind, TabState};
 use crate::conn::{Asker, Target};
@@ -596,6 +597,64 @@ fn keyword_marks(chars: &[char]) -> Vec<Option<u8>> {
     marks
 }
 
+struct PaintCell {
+    fg: Color32,
+    bg: Option<Color32>,
+    bold: bool,
+    italic: bool,
+    under: bool,
+    text: String,
+    wide: bool,
+    skip: bool,
+}
+
+impl PaintCell {
+    fn span(&self) -> usize {
+        if self.wide { 2 } else { 1 }
+    }
+}
+
+// vt100 can spread one grapheme across several cells. Shape it together while
+// keeping every following glyph at its original terminal column.
+fn paint_unicode_run(cells: &[PaintCell], mut draw: impl FnMut(usize, usize, &str)) -> usize {
+    let first = &cells[0];
+    let mut run = String::new();
+    let mut cols = first.span();
+    while let Some(cell) = cells.get(cols) {
+        if cell.skip || cell.text.is_ascii() || cell.fg != first.fg || cell.bg != first.bg
+            || cell.bold != first.bold || cell.italic != first.italic || cell.under != first.under
+        {
+            break;
+        }
+        if run.is_empty() {
+            run.push_str(&first.text);
+        }
+        run.push_str(&cell.text);
+        cols += cell.span();
+    }
+    if run.is_empty() {
+        draw(0, cols, &first.text);
+        return cols;
+    }
+
+    // Only split where both the grapheme and the vt100 cell end.
+    let (mut start, mut col) = (0, 0);
+    let (mut byte_start, mut byte_end) = (0, 0);
+    for (offset, grapheme) in run.grapheme_indices(true) {
+        let end = offset + grapheme.len();
+        while byte_end < end {
+            byte_end += cells[col].text.len();
+            col += cells[col].span();
+        }
+        if byte_end == end {
+            draw(start, col - start, &run[byte_start..end]);
+            start = col;
+            byte_start = end;
+        }
+    }
+    cols
+}
+
 impl App {
     pub fn term_view(&mut self, ui: &mut Ui, idx: usize) {
         let tab_id = self.tabs[idx].id;
@@ -1105,21 +1164,10 @@ impl App {
                 chars.push(ch_);
             }
             let marks = if settings.keywords_highlighting { keyword_marks(&chars) } else { Vec::new() };
-            // Each cell: (fg, bg, bold, italic, underline)
-            struct C {
-                fg: Color32,
-                bg: Option<Color32>,
-                bold: bool,
-                italic: bool,
-                under: bool,
-                text: String,
-                wide: bool,
-                skip: bool,
-            }
-            let mut cells: Vec<C> = Vec::with_capacity(cols as usize);
+            let mut cells: Vec<PaintCell> = Vec::with_capacity(cols as usize);
             for c in 0..cols {
                 let Some(cell) = screen.cell(r, c) else {
-                    cells.push(C { fg: Color32::TRANSPARENT, bg: None, bold: false, italic: false, under: false, text: String::new(), wide: false, skip: true });
+                    cells.push(PaintCell { fg: Color32::TRANSPARENT, bg: None, bold: false, italic: false, under: false, text: String::new(), wide: false, skip: true });
                     continue;
                 };
                 let bold = cell.bold();
@@ -1149,7 +1197,7 @@ impl App {
                         fg = Color32::from_rgb(0x10, 0x10, 0x10);
                     }
                 }
-                cells.push(C {
+                cells.push(PaintCell {
                     fg,
                     bg: bgc,
                     bold,
@@ -1176,7 +1224,7 @@ impl App {
                     c += 1;
                 }
             }
-            // Text: runs of plain ASCII in one style; anything else is placed cell by cell.
+            // Text: runs of plain ASCII in one style, otherwise one grapheme at a time.
             let mut c = 0usize;
             while c < cells.len() {
                 let cell = &cells[c];
@@ -1207,13 +1255,15 @@ impl App {
                     }
                     c = e;
                 } else {
-                    let span = if cell.wide { 2.0 } else { 1.0 };
-                    let center = pos2(x + cw * span / 2.0, y + ch / 2.0);
-                    painter.text(center, Align2::CENTER_CENTER, &cell.text, f, cell.fg);
-                    if cell.under {
-                        painter.line_segment([pos2(x, y + ch - 2.0), pos2(x + cw * span, y + ch - 2.0)], Stroke::new(1.0, cell.fg));
-                    }
-                    c += 1;
+                    c += paint_unicode_run(&cells[c..], |offset, span, text| {
+                        let left = x + cw * offset as f32;
+                        let width = cw * span as f32;
+                        let center = pos2(left + width / 2.0, y + ch / 2.0);
+                        painter.text(center, Align2::CENTER_CENTER, text, f.clone(), cell.fg);
+                        if cell.under {
+                            painter.line_segment([pos2(left, y + ch - 2.0), pos2(left + width, y + ch - 2.0)], Stroke::new(1.0, cell.fg));
+                        }
+                    });
                 }
             }
         }
@@ -1423,6 +1473,46 @@ fn overlay_card(ui: &mut Ui, pal: &Palette, rect: Rect, add: impl FnOnce(&mut Ui
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed_cells(text: &str) -> Vec<PaintCell> {
+        let mut parser = vt100::Parser::default();
+        parser.process(text.as_bytes());
+        let screen = parser.screen();
+        (0..screen.cursor_position().1).map(|col| {
+            let cell = screen.cell(0, col).unwrap();
+            PaintCell {
+                fg: Color32::WHITE, bg: None, bold: cell.bold(), italic: cell.italic(),
+                under: cell.underline(), text: cell.contents().to_owned(),
+                wide: cell.is_wide(), skip: cell.is_wide_continuation(),
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn joined_graphemes_preserve_terminal_columns() {
+        let parts = ["👩🏽‍💻", "🇮🇩", "🇯🇵", "क्ष", "中", "e\u{301}"];
+        let cells = parsed_cells(&(parts.concat() + "X"));
+        let mut expected = parts.into_iter();
+        let mut next = 0;
+        let cols = paint_unicode_run(&cells, |offset, span, text| {
+            assert_eq!(Some(text), expected.next());
+            assert_eq!(offset, next);
+            assert_eq!(span, parsed_cells(text).len());
+            next += span;
+        });
+        assert_eq!(expected.next(), None);
+        assert_eq!(cols, next);
+        assert_eq!(cells[cols].text, "X");
+    }
+
+    #[test]
+    fn graphemes_stop_at_style_and_selection_boundaries() {
+        let mut cells = parsed_cells("🇮\x1b[1m🇩");
+        assert_eq!(paint_unicode_run(&cells, |_, _, text| assert_eq!(text, "🇮")), 1);
+        cells[1].bold = false;
+        cells[1].bg = Some(Color32::BLUE);
+        assert_eq!(paint_unicode_run(&cells, |_, _, text| assert_eq!(text, "🇮")), 1);
+    }
 
     #[test]
     fn idle_shell_without_logs_does_not_trigger_saves() {
