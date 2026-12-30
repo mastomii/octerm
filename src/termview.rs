@@ -665,6 +665,7 @@ impl App {
         let snippets: Vec<(String, String, String)> = self.db.snippets.iter().map(|s| (s.id.clone(), s.label.clone(), s.script.clone())).collect();
         let host_exists = { if let TabKind::Term(t) = &self.tabs[idx].kind { self.db.host(&t.host_id).is_some() } else { false } };
         let mut acts: Vec<Act> = Vec::new();
+        let mut log_closed = false;
         let mut zoom: Option<f32> = None;
         let mut edit_host: Option<String> = None;
         let TabKind::Term(t) = &mut self.tabs[idx].kind else { return };
@@ -706,6 +707,9 @@ impl App {
             } else if t.state() == TabState::Live && w::icon_button(ui, &pal, Icon::Stop, "Disconnect").clicked() {
                 t.backend = None;
                 t.conn = Conn::Ended("Disconnected.".into());
+                // Dropping the backend also drops the receiver for its close event.
+                log_closed = t.log.is_some() || t.access.is_some();
+                t.finish_log(&mut self.db, "disconnected");
             }
         }
         info.max.x = actions.min_rect().left() - ui.spacing().item_spacing.x;
@@ -1450,6 +1454,9 @@ impl App {
             Conn::Live => {}
         }
 
+        if log_closed {
+            self.mark_dirty();
+        }
         if let Some(z) = zoom {
             let s = &mut self.db.settings.font_size;
             *s = if z == 0.0 { 14.0 } else { (*s + z).clamp(9.0, 28.0) };
