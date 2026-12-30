@@ -434,6 +434,22 @@ fn ssh_end_to_end() {
     let err = conn::runtime().block_on(conn::connect(&target(port, "wrong", None), &ask, None, &|_| {})).err().expect("must fail");
     assert!(!err.is_empty());
 
+    // Closing a connecting tab cancels authentication before a startup command can run.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ask = Asker::new(tx, egui::Context::default());
+    let opts = crate::term::SshOpts { cols: 100, rows: 30, term: String::new(), env: vec![], startup: "echo startup".into(), detect_os: false };
+    let be = crate::term::spawn_ssh(target(port, "wrong", None), ask, opts, egui::Context::default());
+    let key = rx.recv_timeout(Duration::from_secs(10)).expect("host key prompt");
+    assert!(matches!(key.ask, Ask::HostKey { .. }));
+    assert!(key.reply.send(Answer::Yes).is_ok());
+    let mut password = rx.recv_timeout(Duration::from_secs(10)).expect("password prompt");
+    assert!(matches!(password.ask, Ask::Secret { .. }));
+    be.send(crate::term::Cmd::Resize(120, 40));
+    drop(be);
+    conn::runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), password.reply.closed()).await.expect("cancel must dismiss the pending password prompt");
+    });
+
     // 3. An interactive terminal session: banner, echo, resize, exit code.
     let (ask, _) = asker(vec![]);
     let opts = crate::term::SshOpts { cols: 100, rows: 30, term: "xterm-256color".into(), env: vec![], startup: String::new(), detect_os: true };
