@@ -647,6 +647,23 @@ impl PaintCell {
     }
 }
 
+// Block and underline cover the visible glyph. Keep the PTY position for the bar and DSR.
+fn cursor_glyph(screen: &vt100::Screen) -> Option<(u16, u16, &vt100::Cell)> {
+    let (row, col) = screen.cursor_position();
+    let (rows, cols) = screen.size();
+    let visible = usize::from(row) + screen.scrollback();
+    if visible >= usize::from(rows.get()) {
+        return None;
+    }
+    let row = visible as u16;
+    // While a wrap is pending vt100 reports the column just beyond the right edge.
+    let mut col = col.min(cols.get() - 1);
+    if screen.cell(row, col)?.is_wide_continuation() {
+        col = col.saturating_sub(1);
+    }
+    Some((row, col, screen.cell(row, col)?))
+}
+
 // vt100 can spread one grapheme across several cells. Shape it together while
 // keeping every following glyph at its original terminal column.
 fn paint_unicode_run(cells: &[PaintCell], mut draw: impl FnMut(usize, usize, &str)) -> usize {
@@ -1311,9 +1328,7 @@ impl App {
         }
 
         // Cursor.
-        let (cr, cc) = screen.cursor_position();
-        let cvr = cr as i64 + sb;
-        if !screen.hide_cursor() && cvr >= 0 && cvr < rows as i64 && t.state() == TabState::Live {
+        if let Some((row, col, cell)) = cursor_glyph(screen).filter(|_| !screen.hide_cursor() && t.state() == TabState::Live) {
             let style = match screen.cursor_style() {
                 vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline => "underline",
                 vt100::CursorStyle::BlinkVerticalBar | vt100::CursorStyle::SteadyVerticalBar => "bar",
@@ -1329,26 +1344,29 @@ impl App {
                 let next = if since_input < 0.6 { 0.6 - since_input } else { 0.55 - (now % 0.55) };
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(next + 0.005));
             }
-            let x = origin.x + cc as f32 * cw;
-            let y = origin.y + cvr as f32 * ch;
-            let wide = screen.cell(cr, cc).map(|c| c.is_wide()).unwrap_or(false);
-            let rect = Rect::from_min_size(pos2(x, y), vec2(cw * if wide { 2.0 } else { 1.0 }, ch));
+            let x = origin.x + col as f32 * cw;
+            let y = origin.y + row as f32 * ch;
+            let rect = Rect::from_min_size(pos2(x, y), vec2(cw * if cell.is_wide() { 2.0 } else { 1.0 }, ch));
             let ccol = scheme::hex(sch.cursor);
             if !focused {
                 painter.rect_stroke(rect.shrink(0.5), 1.0, Stroke::new(1.0, ccol), StrokeKind::Inside);
             } else if on {
                 match style {
                     "bar" => {
-                        painter.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, ch)), 0.0, ccol);
+                        let bar_x = origin.x + (screen.cursor_position().1 as f32 * cw).min(cols as f32 * cw - 2.0);
+                        painter.rect_filled(Rect::from_min_size(pos2(bar_x, y), vec2(2.0, ch)), 0.0, ccol);
                     }
                     "underline" => {
                         painter.rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max), 0.0, ccol);
                     }
                     _ => {
                         painter.rect_filled(rect, 1.0, ccol);
-                        if let Some(cell) = screen.cell(cr, cc) {
-                            if cell.has_contents() {
-                                painter.text(pos2(x, y + ty), Align2::LEFT_TOP, cell.contents(), font.clone(), bg);
+                        if cell.has_contents() {
+                            let f = if cell.bold() { bfont.clone() } else { font.clone() };
+                            if cell.is_wide() {
+                                painter.text(rect.center(), Align2::CENTER_CENTER, cell.contents(), f, bg);
+                            } else {
+                                painter.text(pos2(x, y + ty), Align2::LEFT_TOP, cell.contents(), f, bg);
                             }
                         }
                     }
@@ -1626,6 +1644,41 @@ mod tests {
         tab.find = "x".into();
         tab.run_find();
         assert_eq!(tab.find_hits, [(0, 2, 1), (1, 6, 1), (1, 9, 1)]);
+    }
+
+    #[test]
+    fn cursor_uses_visible_wide_glyph_without_moving_the_pty() {
+        let mut p = term::new_parser(2, 8, 8);
+        p.process("old\r\npast\r\nA\x1b[1m😀\x1b[0mB\r\n\x1b[1;3H".as_bytes());
+        for offset in [0, 1] {
+            p.screen_mut().set_scrollback(offset);
+            let (row, col, cell) = cursor_glyph(p.screen()).unwrap();
+            assert_eq!((row, col), (offset as u16, 1));
+            assert!(cell.is_wide() && cell.bold());
+            assert_eq!(cell.contents(), "😀");
+            assert_eq!(p.screen().cursor_position(), (0, 2));
+        }
+        p.screen_mut().set_scrollback(2);
+        assert!(cursor_glyph(p.screen()).is_none());
+        p.screen_mut().set_scrollback(0);
+        p.process(b"\x1b[6n\x1b[1;4H");
+        assert_eq!(p.callbacks().replies.as_slice(), b"\x1b[1;3R");
+        let (row, col, cell) = cursor_glyph(p.screen()).unwrap();
+        assert_eq!((row, col, cell.contents()), (0, 3, "B"));
+        assert!(!cell.is_wide());
+    }
+
+    #[test]
+    fn cursor_stays_on_the_last_glyph_until_wrap() {
+        for (text, lead, glyph) in [("12345678", 7, "8"), ("123456🇮🇩", 6, "🇮🇩")] {
+            let mut p = term::new_parser(2, 8, 0);
+            p.process(text.as_bytes());
+            let (row, col, cell) = cursor_glyph(p.screen()).unwrap();
+            assert_eq!((row, col, cell.contents()), (0, lead, glyph));
+            assert_eq!(p.screen().cursor_position(), (0, 8));
+            p.process(b"X");
+            assert_eq!(p.screen().cursor_position(), (1, 1));
+        }
     }
 
     #[test]
