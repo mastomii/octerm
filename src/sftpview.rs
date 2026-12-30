@@ -930,19 +930,44 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         });
         return out;
     }
+    if visible.is_empty() && !p.loading && !(remote && p.path.is_empty()) {
+        bui.add_space(((body.height() - 56.0) * 0.5).clamp(0.0, 48.0));
+        bui.vertical_centered(|ui| {
+            let mut action = |message, icon, label| {
+                ui.label(egui::RichText::new(message).size(12.5).color(pal.dim));
+                ui.add_space(4.0);
+                w::button_sized(ui, pal, w::Kind::Secondary, Some(icon), label, 28.0).clicked()
+            };
+            if !p.filter.is_empty() {
+                if action("Nothing matches the filter", Icon::Close, "Clear filter") {
+                    p.filter.clear();
+                    p.anchor = None;
+                }
+            } else if !p.entries.is_empty() {
+                if action("All files are hidden", Icon::Eye, "Show hidden files") {
+                    p.hidden = true;
+                    p.anchor = None;
+                }
+            } else if p.path.is_empty() {
+                if action("No drives available", Icon::Refresh, "Refresh") {
+                    out.push(PAct::Refresh);
+                }
+            } else if action("This folder is empty", Icon::FolderPlus, "New folder") {
+                out.push(PAct::Mkdir);
+            }
+        });
+    }
     let mods = bui.input(|i| i.modifiers);
-    egui::ScrollArea::vertical().id_salt((id, "list")).auto_shrink([false, false]).show_rows(&mut bui, ROW_H, visible.len() + 1, |ui, range| {
+    let rows = if visible.is_empty() { 0 } else { visible.len() + 1 };
+    egui::ScrollArea::vertical().id_salt((id, "list")).auto_shrink([false, false]).show_rows(&mut bui, ROW_H, rows, |ui, range| {
         for vi in range {
             let w_ = ui.available_width();
             if vi == visible.len() {
                 // Empty space below the list: clears the selection.
-                let (r, resp) = ui.allocate_exact_size(vec2(w_, ROW_H), Sense::click());
+                let (_, resp) = ui.allocate_exact_size(vec2(w_, ROW_H), Sense::click());
                 if resp.clicked() {
                     p.sel.clear();
                     p.anchor = None;
-                }
-                if visible.is_empty() {
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, if p.entries.is_empty() { "This folder is empty" } else { "Nothing matches the filter" }, egui::FontId::proportional(12.5), pal.faint);
                 }
                 continue;
             }
