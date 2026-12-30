@@ -22,6 +22,17 @@ pub fn state_color(pal: &Palette, s: TabState) -> Color32 {
     }
 }
 
+fn tab_step(i: &mut egui::InputState) -> i32 {
+    // egui ignores extra Shift when matching Ctrl+Tab, so consume the specific chord first.
+    if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageUp) {
+        -1
+    } else if i.consume_key(Modifiers::CTRL, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageDown) {
+        1
+    } else {
+        0
+    }
+}
+
 impl App {
     pub fn frame_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -91,14 +102,13 @@ impl App {
         let mut open_palette = false;
         let mut local = false;
         let mut close = false;
-        let mut next: i32 = 0;
         let mut settings = false;
         let mut toggle_side = false;
         let mut lock = false;
         // Only keys a terminal program never receives: Ctrl+Shift combinations, Ctrl+Tab, Ctrl+,
         // and Ctrl+PgUp/PgDn (the Windows Terminal and GNOME Terminal set). Plain Ctrl+letter
         // keys belong to the shell and the programs in it (nano, vim, emacs, readline, tmux).
-        ctx.input_mut(|i| {
+        let next = ctx.input_mut(|i| {
             if i.consume_key(ctrl_shift, Key::P) {
                 open_palette = true;
             }
@@ -111,18 +121,13 @@ impl App {
             if i.consume_key(ctrl_shift, Key::W) {
                 close = true;
             }
-            if i.consume_key(Modifiers::CTRL, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageDown) {
-                next = 1;
-            }
-            if i.consume_key(ctrl_shift, Key::Tab) || i.consume_key(Modifiers::CTRL, Key::PageUp) {
-                next = -1;
-            }
             if i.consume_key(Modifiers::CTRL, Key::Comma) {
                 settings = true;
             }
             if i.consume_key(ctrl_shift, Key::B) {
                 toggle_side = true;
             }
+            tab_step(i)
         });
         if lock {
             self.lock_now();
@@ -496,4 +501,20 @@ fn nav_row(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, count: Option<us
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[test]
+fn tab_shortcuts_consume_the_correct_direction() {
+    for (key, modifiers, step) in [
+        (Key::Tab, Modifiers::CTRL | Modifiers::SHIFT, -1),
+        (Key::Tab, Modifiers::CTRL, 1),
+        (Key::PageUp, Modifiers::CTRL, -1),
+        (Key::PageDown, Modifiers::CTRL, 1),
+        (Key::Tab, Modifiers::NONE, 0),
+    ] {
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        assert_eq!(tab_step(&mut input), step);
+        assert_eq!(input.events.is_empty(), step != 0);
+    }
 }
