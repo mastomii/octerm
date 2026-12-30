@@ -232,6 +232,11 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn setstat(&mut self, id: u32, _path: String, _a: FileAttributes) -> Result<Status, StatusCode> {
+        #[cfg(unix)]
+        if let Some(mode) = _a.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.local(&_path), std::fs::Permissions::from_mode(mode)).map_err(io_code)?;
+        }
         Ok(Fs::ok(id))
     }
 
@@ -277,6 +282,9 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Result<Data, StatusCode> {
+        if offset > 0 && self.root.join("fail-read").exists() {
+            return Err(StatusCode::Failure);
+        }
         let f = self.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
         f.seek(SeekFrom::Start(offset)).map_err(io_code)?;
         let mut buf = vec![0u8; len as usize];
@@ -317,6 +325,10 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn rename(&mut self, id: u32, a: String, b: String) -> Result<Status, StatusCode> {
+        // SFTP v3 rejects an existing destination. Optionally fail the second rename too.
+        if self.local(&b).exists() || (a.ends_with(".part") && self.root.join("fail-publish").exists()) {
+            return Err(StatusCode::Failure);
+        }
         std::fs::rename(self.local(&a), self.local(&b)).map_err(io_code)?;
         Ok(Fs::ok(id))
     }
@@ -558,6 +570,60 @@ fn sftp_round_trip(port: u16, root: &Path) {
     }
     assert_eq!(std::fs::read(dl.join("big.bin")).unwrap(), big, "downloaded bytes match");
     assert_eq!(std::fs::read_to_string(dl.join("tree/inner/a.txt")).unwrap(), "nested");
+
+    let remote = root.join("up/big.bin");
+    let downloaded = dl.join("big.bin");
+    std::fs::write(&remote, b"previous upload").unwrap();
+    std::fs::write(&downloaded, b"previous download").unwrap();
+    #[cfg(unix)]
+    for p in [&remote, &downloaded] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let transfer = |job, upload, cancel, success| {
+        if upload {
+            w.send(Cmd::Upload { job, items: vec![local.join("big.bin")], remote_dir: "/up".into() });
+        } else {
+            let items = listing_of(&w, "/up", &listing).into_iter().filter(|e| e.name == "big.bin").collect();
+            w.send(Cmd::Download { job, items, local_dir: dl.clone() });
+        }
+        if cancel {
+            w.send(Cmd::Cancel(job));
+        }
+        let events = wait_for(&w.rx, 20, |e| matches!(e, Event::JobDone { job: id, .. } if *id == job));
+        if let Some(Event::JobDone { ok, msg, .. }) = events.last() {
+            assert_eq!(*ok, success, "job {job}: {msg}");
+            if cancel {
+                assert_eq!(msg, "Cancelled");
+            }
+        }
+        if upload {
+            listing(&w, "/up");
+        }
+        let dir = if upload { root.join("up") } else { dl.clone() };
+        assert!(!std::fs::read_dir(dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".octerm-")));
+    };
+    transfer(3, true, true, false);
+    assert_eq!(std::fs::read(&remote).unwrap(), b"previous upload");
+    std::fs::write(root.join("fail-publish"), b"").unwrap();
+    transfer(4, true, false, false);
+    assert_eq!(std::fs::read(&remote).unwrap(), b"previous upload");
+    std::fs::remove_file(root.join("fail-publish")).unwrap();
+    transfer(5, true, false, true);
+    assert_eq!(std::fs::read(&remote).unwrap(), big);
+    transfer(6, false, true, false);
+    assert_eq!(std::fs::read(&downloaded).unwrap(), b"previous download");
+    std::fs::write(root.join("fail-read"), b"").unwrap();
+    transfer(7, false, false, false);
+    assert_eq!(std::fs::read(&downloaded).unwrap(), b"previous download");
+    std::fs::remove_file(root.join("fail-read")).unwrap();
+    transfer(8, false, false, true);
+    assert_eq!(std::fs::read(&downloaded).unwrap(), big);
+    #[cfg(unix)]
+    for p in [&remote, &downloaded] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o640);
+    }
 
     let all = listing_of(&w, "/", &listing);
     let up_entry: Vec<_> = all.into_iter().filter(|e| e.name == "up").collect();
