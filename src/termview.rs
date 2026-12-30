@@ -291,7 +291,7 @@ impl TermTab {
         let mut dirty = false;
         if self.local.is_some() && self.log.is_none() && self.conn == Conn::Live && !self.demo {
             self.start_log(db);
-            dirty = true;
+            dirty = self.log.is_some();
         }
         let Some(b) = &self.backend else { return dirty };
         let mut events = Vec::new();
@@ -1423,6 +1423,19 @@ fn overlay_card(ui: &mut Ui, pal: &Palette, rect: Rect, add: impl FnOnce(&mut Ui
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_shell_without_logs_does_not_trigger_saves() {
+        let mut db = Db::default();
+        db.settings.session_logs = false;
+        let mut tab = TermTab::blank(String::new(), String::new(), &db.settings);
+        tab.local = Some("test".into());
+        tab.conn = Conn::Live;
+        for _ in 0..60 {
+            assert!(!tab.poll(&mut db, &mut Vec::new()));
+        }
+        assert!(db.logs.is_empty());
+    }
 
     #[test]
     fn retry_reloads_saved_server_and_keeps_quick_connect() {
