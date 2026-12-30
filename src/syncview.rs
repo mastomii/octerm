@@ -177,21 +177,24 @@ impl App {
         self.toast(why.to_string(), ToastKind::Error);
     }
 
-    fn sync_turned_on(&mut self, ctx: &egui::Context, st: SyncState, now: f64) {
-        if let Err(e) = sync::save_state(&st) {
-            self.toast(format!("Could not save the sync settings: {}", e), ToastKind::Error);
-        }
+    fn sync_turned_on(&mut self, ctx: &egui::Context, st: SyncState, now: f64) -> bool {
         // Access-log rows made here before sync have no device id yet: they are this device's.
-        crate::access::set_device(&st.device_id, &st.device_name);
         for a in self.db.access.iter_mut().filter(|a| a.device_id.is_empty()) {
             a.device_id = st.device_id.clone();
             a.device_name = st.device_name.clone();
         }
+        // Even a fresh installation needs a database before it has a sync snapshot.
+        if let Err(e) = crate::store::save(&self.db).and_then(|_| sync::save_state(&st)) {
+            self.toast(format!("Could not enable sync: {}", e), ToastKind::Error);
+            return false;
+        }
+        crate::access::set_device(&st.device_id, &st.device_name);
         self.sync.state = Some(st);
         self.sync.error.clear();
         self.sync.devices_loaded = false;
         self.sync.next_at = now;
         self.sync_load_devices(ctx);
+        true
     }
 
     fn sync_msg(&mut self, ctx: &egui::Context, now: f64, m: Msg) {
@@ -311,9 +314,10 @@ impl App {
             Msg::Joined(r) => match r {
                 Ok(st) => {
                     let name = st.device_name.clone();
-                    self.sync_turned_on(ctx, st, now);
                     self.sync.dialog = None;
-                    self.toast(format!("{} is now syncing.", name), ToastKind::Success);
+                    if self.sync_turned_on(ctx, st, now) {
+                        self.toast(format!("{} is now syncing.", name), ToastKind::Success);
+                    }
                 }
                 Err(e) => {
                     if let Some(Dialog::Join { busy, error, check, cancel, .. }) = self.sync.dialog.as_mut() {

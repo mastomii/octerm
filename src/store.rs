@@ -57,28 +57,46 @@ pub fn log_path(id: &str) -> PathBuf {
 }
 
 /// Load the database. With the app lock on, call it only once unlocked.
-pub fn load() -> Db {
-    let path = db_path();
-    let text = match crate::lock::read(&path) {
-        Ok(b) => b.map(|b| String::from_utf8_lossy(&b).to_string()),
-        Err(e) => {
-            // Locked or undecryptable: start empty; `save` refuses to write over it.
-            eprintln!("octerm: {}", e);
-            None
+pub fn load() -> Result<Db, String> {
+    load_from(&db_path(), &crate::sync::state_path())
+}
+
+fn load_from(path: &std::path::Path, sync: &std::path::Path) -> Result<Db, String> {
+    let Some(bytes) = crate::lock::read(path)? else {
+        // An empty database paired with a previous sync snapshot would delete remote items.
+        if sync.try_exists().map_err(|e| e.to_string())? {
+            return Err("octerm.json is missing but sync settings are present.".into());
         }
+        return Ok(Db::default());
     };
-    let mut db: Db = match text {
-        Some(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-            // Keep the unreadable file aside instead of overwriting it.
-            let _ = fs::copy(&path, path.with_extension("json.broken"));
-            eprintln!("octerm: could not read {}: {}", path.display(), e);
-            Db::default()
-        }),
-        None => Db::default(),
-    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !value["hosts"].is_array() {
+        return Err("The server list is missing or invalid.".into());
+    }
+    let mut db: Db = serde_json::from_value(value).map_err(|e| e.to_string())?;
     open_secrets(&mut db);
     db.version = 1;
-    db
+    Ok(db)
+}
+
+#[test]
+fn load_distinguishes_first_run_from_data_loss() {
+    let dir = std::env::temp_dir().join(crate::model::new_id("octerm-load"));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("octerm.json");
+    let sync = dir.join("sync.json");
+    assert!(load_from(&path, &sync).unwrap().hosts.is_empty());
+    fs::write(&sync, "{}").unwrap();
+    assert!(load_from(&path, &sync).is_err());
+    for corrupt in ["{", "{}", r#"{"hosts":null}"#] {
+        fs::write(&path, corrupt).unwrap();
+        assert!(load_from(&path, &sync).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+    }
+    fs::write(&path, r#"{"hosts":[]}"#).unwrap();
+    assert!(load_from(&path, &sync).unwrap().hosts.is_empty());
+    assert!(load_from(&dir, &sync).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 pub fn save(db: &Db) -> Result<(), String> {

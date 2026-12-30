@@ -215,12 +215,18 @@ impl App {
         // Sealed files without `lock.json`: hold everything, as when locked (see `lockview`).
         let missing = !demo && crate::lock::orphaned();
         let locked = !demo && (crate::lock::enabled() || missing);
+        let mut lock = crate::lockview::LockUi::new(locked, missing);
         let mut db = if demo {
             crate::demo::db()
         } else if locked {
             crate::model::Db::default()
         } else {
-            store::load()
+            store::load().unwrap_or_else(|e| {
+                lock.shown = true;
+                lock.booting = true;
+                lock.load_error = Some(e);
+                Db::default()
+            })
         };
         if launch.light {
             db.settings.theme = "light".into();
@@ -261,12 +267,12 @@ impl App {
             font_name,
             term_bold,
             shells: crate::term::local_shells(),
-            sync: crate::syncview::SyncUi::new(!demo && !locked),
-            lock: crate::lockview::LockUi::new(locked, missing),
+            sync: crate::syncview::SyncUi::new(!demo && !lock.booting),
+            lock,
         };
         if demo {
             crate::demo::stage(&mut app, &launch);
-        } else if !locked {
+        } else if !app.lock.booting {
             app.after_load();
         }
         app

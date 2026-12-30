@@ -28,6 +28,7 @@ pub struct LockUi {
     pub shown: bool,
     /// Locked since start-up: the data is not loaded yet.
     pub booting: bool,
+    pub load_error: Option<String>,
     pub password: String,
     pub error: String,
     pub busy: bool,
@@ -45,7 +46,7 @@ pub struct LockUi {
 impl LockUi {
     pub fn new(at_start: bool, missing: bool) -> LockUi {
         let (tx, rx) = mpsc::channel();
-        LockUi { shown: at_start, booting: at_start, password: String::new(), error: String::new(), busy: false, forgot: false, last_input: 0.0, dialog: None, demo_on: false, missing, tx, rx }
+        LockUi { shown: at_start, booting: at_start, load_error: None, password: String::new(), error: String::new(), busy: false, forgot: false, last_input: 0.0, dialog: None, demo_on: false, missing, tx, rx }
     }
 }
 
@@ -96,14 +97,12 @@ impl App {
                 self.lock.busy = false;
                 match r {
                     Ok(()) => {
-                        self.lock.shown = false;
                         self.lock.password.clear();
                         self.lock.error.clear();
                         if self.lock.booting {
-                            self.lock.booting = false;
-                            self.db = crate::store::load();
-                            self.sync = crate::syncview::SyncUi::new(true);
-                            self.after_load();
+                            self.load_after_unlock();
+                        } else {
+                            self.lock.shown = false;
                         }
                     }
                     Err(e) => self.lock.error = e,
@@ -112,6 +111,20 @@ impl App {
             LockMsg::Set(r) => self.lock_dialog_done(r, "App password set. Octerm's data on this computer is now encrypted with it."),
             LockMsg::Changed(r) => self.lock_dialog_done(r, "App password changed."),
             LockMsg::Off(r) => self.lock_dialog_done(r, &format!("App password removed. The data is back to {} protection only.", crate::vault::protection_name())),
+        }
+    }
+
+    fn load_after_unlock(&mut self) {
+        match crate::store::load() {
+            Ok(db) => {
+                self.db = db;
+                self.lock.load_error = None;
+                self.lock.booting = false;
+                self.lock.shown = false;
+                self.sync = crate::syncview::SyncUi::new(true);
+                self.after_load();
+            }
+            Err(e) => self.lock.load_error = Some(e),
         }
     }
 
@@ -195,6 +208,15 @@ impl App {
         ui.add_space(12.0);
         w::wordmark(ui, &pal, 24.0);
         ui.add_space(18.0);
+        if let Some(error) = &self.lock.load_error {
+            ui.label(RichText::new("Could not open local data").size(14.0).color(pal.red));
+            ui.add(egui::Label::new(format!("{error}\n\nSaving and sync are paused. Check permissions or restore a working copy of {}.", crate::store::db_path().display())).wrap());
+            ui.add_space(16.0);
+            if w::primary(ui, &pal, Some(Icon::Refresh), "Try again").clicked() {
+                self.load_after_unlock();
+            }
+            return;
+        }
         if self.lock.missing {
             ui.label(RichText::new("The lock file is missing").size(14.0).color(pal.red));
             ui.add_space(10.0);
