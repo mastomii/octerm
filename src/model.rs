@@ -109,6 +109,8 @@ pub struct Settings {
     #[serde(default)]
     pub sidebar_hidden: bool,
     #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
     pub option_is_meta: bool,
     #[serde(default)]
     pub brighten_bold_text: bool,

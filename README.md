@@ -129,6 +129,18 @@ it once with right-click → **Open** (or System Settings → Privacy & Security
 
 The macOS and Linux builds are new and less tested than the Windows one; reports are welcome.
 
+### Updates
+
+In **Settings → About**, check for a newer stable release on GitHub. Automatic updates are off
+by default. A manual check with this option off only shows a notification.
+
+With automatic updates enabled, Octerm checks at launch and daily while open.
+When a newer version is available, Octerm downloads the matching package in the background and
+shows progress in a notification. Octerm checks the package against the release's SHA-256 digest.
+The Windows installer opens only when you click **Install**. On macOS, open the disk image
+from the notification. On portable Windows and Linux, open the archive and unpack it manually.
+Keep your existing portable `data` folder when replacing the executable.
+
 <br />
 
 ## Features

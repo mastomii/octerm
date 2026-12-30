@@ -397,6 +397,10 @@ impl App {
             });
         });
         ui.add_space(22.0);
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(ui.clip_rect().right() - ui.cursor().left() - 12.0));
+            group(ui, &pal, "Updates", |ui| self.updates.settings(ui, &pal, &mut self.db.settings));
+        });
         group(ui, &pal, "Keyboard shortcuts", |ui| {
             let list = [
                 ("Ctrl Shift P", "Quick connect and command palette"),

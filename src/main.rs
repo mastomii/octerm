@@ -41,6 +41,8 @@ mod vault;
 mod syntax;
 mod sync;
 mod syncview;
+mod update;
+mod updateview;
 mod widgets;
 
 use app::{App, Launch};

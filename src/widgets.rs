@@ -743,6 +743,7 @@ pub fn empty_state(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, text: &s
 
 /// A centred modal over a dimmed backdrop. Returns (content result, backdrop clicked).
 pub fn modal<R>(ctx: &egui::Context, pal: &Palette, id: &str, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("overlay-open"), true));
     let t = motion::ease_out(motion::since_shown(ctx, Id::new(("modal", id))) / motion::SLOW);
     let backdrop = egui::Area::new(Id::new(("modal-backdrop", id)))
         .order(egui::Order::Middle)
@@ -798,6 +799,7 @@ pub fn dialog_header(ui: &mut Ui, pal: &Palette, title: &str, subtitle: &str) ->
 
 /// A panel that slides in from the right edge of `area`, over the content.
 pub fn drawer<R>(ctx: &egui::Context, pal: &Palette, id: &str, area: Rect, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ctx.data_mut(|d| d.insert_temp(Id::new("overlay-open"), true));
     let t = motion::ease_out(motion::since_shown(ctx, Id::new(("drawer", id))) / motion::SLOW);
     let w = width.min(area.width() - 40.0);
     let x = area.right() - w * t - 8.0 * t;
@@ -874,14 +876,14 @@ pub enum ToastKind {
 }
 
 /// Draw toasts stacked at the bottom right; drops the ones that have expired.
-pub fn toasts(ctx: &egui::Context, pal: &Palette, list: &mut Vec<Toast>) {
+pub fn toasts(ctx: &egui::Context, pal: &Palette, list: &mut Vec<Toast>, bottom_offset: f32) {
     let now = ctx.input(|i| i.time);
     list.retain(|t| now - t.born < 4.5);
     if list.is_empty() {
         return;
     }
     let screen = ctx.content_rect();
-    let mut y = screen.bottom() - 20.0;
+    let mut y = screen.bottom() - 20.0 - bottom_offset;
     for (i, t) in list.iter().enumerate().rev() {
         let age = (now - t.born) as f32;
         let a_in = motion::ease_out(age / 0.22);

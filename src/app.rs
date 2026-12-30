@@ -205,6 +205,7 @@ pub struct App {
     pub term_bold: bool,
     pub shells: Vec<(String, String)>,
     pub sync: crate::syncview::SyncUi,
+    pub updates: crate::updateview::Updates,
     pub lock: crate::lockview::LockUi,
 }
 
@@ -270,10 +271,12 @@ impl App {
             term_bold,
             shells: crate::term::local_shells(),
             sync: crate::syncview::SyncUi::new(!demo && !lock.booting),
+            updates: Default::default(),
             lock,
         };
         if demo {
             crate::demo::stage(&mut app, &launch);
+            app.updates.demo(&launch.dialog, &mut app.db.settings);
         } else if !app.lock.booting {
             app.after_load();
         }

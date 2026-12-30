@@ -35,7 +35,7 @@ impl App {
         if self.lock.shown {
             self.lock_screen(ui);
             let mut toasts = std::mem::take(&mut self.toasts);
-            w::toasts(&ctx, &pal, &mut toasts);
+            w::toasts(&ctx, &pal, &mut toasts, 0.0);
             self.toasts = toasts;
             return;
         }
@@ -79,8 +79,9 @@ impl App {
 
         self.drawers(&ctx, body);
         self.dialogs(&ctx);
+        let update_height = self.update_toast(&ctx);
         let mut toasts = std::mem::take(&mut self.toasts);
-        w::toasts(&ctx, &pal, &mut toasts);
+        w::toasts(&ctx, &pal, &mut toasts, update_height);
         self.toasts = toasts;
         w::resize_edges(&ctx);
     }
