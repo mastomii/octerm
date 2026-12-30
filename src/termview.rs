@@ -170,7 +170,7 @@ impl TermTab {
         tab.local = Some(shell.to_string());
         tab.backend = Some(term::spawn_local(shell, tab.cols, tab.rows, ctx.clone())?);
         tab.conn = Conn::Live;
-        tab.os = "windows".into();
+        tab.os = std::env::consts::OS.into();
         Ok(tab)
     }
 
