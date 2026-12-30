@@ -109,9 +109,26 @@ impl App {
             self.v.group = None;
             self.v.host_search.clear();
         }
+        let q = self.v.host_search.trim().to_lowercase();
+        let groups: Vec<Group> = if q.is_empty() { self.db.groups.iter().filter(|g| g.parent == self.v.group).cloned().collect() } else { self.db.groups.iter().filter(|g| g.name.to_lowercase().contains(&q)).cloned().collect() };
+        let hosts: Vec<Host> = self
+            .db
+            .sorted_hosts()
+            .into_iter()
+            .filter(|h| {
+                if q.is_empty() {
+                    h.group == self.v.group
+                } else {
+                    let hay = format!("{} {} {} {} {} {}", h.display_label(), h.address, h.username, h.tags.join(" "), h.os, self.db.group_name(&h.group)).to_lowercase();
+                    q.split_whitespace().all(|t| hay.contains(t))
+                }
+            })
+            .cloned()
+            .collect();
+
         // Header.
         ui.horizontal(|ui| {
-            w::page_title(ui, &pal, "Servers", Some(self.db.hosts.len()), "");
+            w::page_title(ui, &pal, "Servers", Some(hosts.len()), "");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !empty && w::primary(ui, &pal, Some(Icon::Plus), "New server").clicked() {
                     self.new_host();
@@ -141,7 +158,9 @@ impl App {
 
         // Toolbar: search, sort, view.
         ui.horizontal(|ui| {
-            w::search_field(ui, &pal, &mut self.v.host_search, "Search servers, addresses, tags", 340.0, "host-search");
+            if w::search_field(ui, &pal, &mut self.v.host_search, "Search servers, addresses, tags", 340.0, "host-search").changed() {
+                ui.ctx().request_discard("refresh server count and results");
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let view = if self.db.settings.hosts_view == "list" { 1 } else { 0 };
                 if let Some(v) = w::icon_segmented(ui, &pal, "hosts-view", &[(Icon::Grid, "Grid"), (Icon::List, "List")], view) {
@@ -161,7 +180,6 @@ impl App {
         });
         ui.add_space(14.0);
 
-        let q = self.v.host_search.trim().to_lowercase();
         // Breadcrumb for the current group.
         if q.is_empty() {
             if let Some(gid) = self.v.group.clone() {
@@ -191,22 +209,6 @@ impl App {
                 }
             }
         }
-
-        let groups: Vec<Group> = if q.is_empty() { self.db.groups.iter().filter(|g| g.parent == self.v.group).cloned().collect() } else { self.db.groups.iter().filter(|g| g.name.to_lowercase().contains(&q)).cloned().collect() };
-        let hosts: Vec<Host> = self
-            .db
-            .sorted_hosts()
-            .into_iter()
-            .filter(|h| {
-                if q.is_empty() {
-                    h.group == self.v.group
-                } else {
-                    let hay = format!("{} {} {} {} {} {}", h.display_label(), h.address, h.username, h.tags.join(" "), h.os, self.db.group_name(&h.group)).to_lowercase();
-                    q.split_whitespace().all(|t| hay.contains(t))
-                }
-            })
-            .cloned()
-            .collect();
 
         let list = self.db.settings.hosts_view == "list";
         egui::ScrollArea::vertical().id_salt("hosts-scroll").auto_shrink([false, false]).show(ui, |ui| {
