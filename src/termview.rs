@@ -621,7 +621,37 @@ impl App {
             let p = ui.painter();
             p.line_segment([pos2(bar.left(), bar.bottom() - 0.5), pos2(bar.right(), bar.bottom() - 0.5)], Stroke::new(1.0, pal.border));
         }
-        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(16.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        // Lay out actions first so even a long route cannot push them out of the toolbar.
+        let mut info = bar.shrink2(vec2(16.0, 0.0));
+        let mut actions = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        {
+            let ui = &mut actions;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if w::icon_button(ui, &pal, Icon::Code, "Commands").clicked() {
+                t.side = !t.side;
+            }
+            if w::icon_button(ui, &pal, Icon::Search, "Find (Ctrl+Shift+F)").clicked() {
+                t.find_open = !t.find_open;
+            }
+            if t.local.is_none() && t.target.is_some() && w::icon_button(ui, &pal, Icon::Folder, "Browse this server's files").clicked() {
+                acts.push(Act::FilesFromTab(tab_id));
+            }
+            if w::icon_button(ui, &pal, Icon::Trash, "Clear scrollback").clicked() {
+                t.parser.screen_mut().clear_scrollback();
+                t.sel = None;
+            }
+            if t.state() == TabState::Down {
+                if w::button_sized(ui, &pal, w::Kind::Primary, Some(Icon::Refresh), "Reconnect", 28.0).clicked() {
+                    acts.push(Act::Reconnect(tab_id));
+                }
+            } else if t.state() == TabState::Live && w::icon_button(ui, &pal, Icon::Stop, "Disconnect").clicked() {
+                t.backend = None;
+                t.conn = Conn::Ended("Disconnected.".into());
+            }
+        }
+        info.max.x = actions.min_rect().left() - ui.spacing().item_spacing.x;
+        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        bar_ui.set_clip_rect(info.intersect(ui.clip_rect()));
         {
             let ui = &mut bar_ui;
             let (dot, label) = match &t.conn {
@@ -633,12 +663,8 @@ impl App {
             w::status_pill(ui, label, dot);
             ui.add_space(4.0);
             let title_font = theme::semibold(13.5);
-            let title = w::elide(ui.painter(), &t.title, &title_font, (ui.available_width() * 0.4).max(120.0));
+            let title = w::elide(ui.painter(), &t.title, &title_font, ui.available_width() * 0.45);
             let l = ui.label(egui::RichText::new(&title).font(title_font).color(pal.text));
-            if title != t.title {
-                l.on_hover_text(&t.title);
-            }
-            ui.label(egui::RichText::new(&t.subtitle).size(12.5).color(pal.dim));
             // Jump servers this session goes through, nearest first: "via 10.0.4.5".
             let mut hops: Vec<&Target> = Vec::new();
             let mut j = t.target.as_ref().and_then(|x| x.jump.as_deref());
@@ -646,10 +672,19 @@ impl App {
                 hops.push(h);
                 j = h.jump.as_deref();
             }
-            if !hops.is_empty() {
+            let available = ui.available_width();
+            let endpoint_w = if hops.is_empty() { available } else { (available - ui.spacing().item_spacing.x) * 0.5 };
+            let subtitle = w::elide(ui.painter(), &t.subtitle, &egui::FontId::proportional(12.5), endpoint_w);
+            let endpoint = ui.label(egui::RichText::new(&subtitle).size(12.5).color(pal.dim));
+            if subtitle != t.subtitle {
+                endpoint.on_hover_text(&t.subtitle);
+            }
+            if !hops.is_empty() && ui.available_width() >= 48.0 {
                 hops.reverse();
                 let text = format!("via {}", hops.iter().map(|h| h.address.as_str()).collect::<Vec<_>>().join(" → "));
-                let g = ui.painter().layout_no_wrap(text, egui::FontId::proportional(11.5), pal.dim);
+                let font = egui::FontId::proportional(11.5);
+                let shown = w::elide(ui.painter(), &text, &font, ui.available_width() - 32.0);
+                let g = ui.painter().layout_no_wrap(shown, font, pal.dim);
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 32.0, 22.0), egui::Sense::hover());
                 ui.painter().rect(r, 11.0, pal.control, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
                 icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(r.left() + 13.0, r.center().y), egui::vec2(13.0, 13.0)), Icon::Layers, pal.accent);
@@ -657,41 +692,28 @@ impl App {
                 let tip = hops.iter().map(|h| format!("{}  ({}{}{})", h.label, if h.username.is_empty() { String::new() } else { format!("{}@", h.username) }, h.address, if h.port == 22 { String::new() } else { format!(":{}", h.port) })).collect::<Vec<_>>().join("\n");
                 resp.on_hover_text(format!("Connected through jump server:\n{}", tip));
             }
-            if let Some(fam) = crate::osicon::family(&t.os) {
-                let label = crate::osicon::name(fam);
-                let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), pal.dim);
+            let family = crate::osicon::family(&t.os);
+            let os = match family {
+                Some(fam) => crate::osicon::name(fam),
+                None => t.os.as_str(),
+            };
+            let os_w = w::badge_width(ui.painter(), os, false) + if family.is_some() { 16.0 } else { 0.0 };
+            let show_os = !os.is_empty() && os_w <= ui.available_width();
+            if !os.is_empty() && !show_os {
+                l.on_hover_text(format!("{}\n{}\n{}", t.title, t.subtitle, os));
+            } else if title != t.title {
+                l.on_hover_text(&t.title);
+            }
+            if let Some(fam) = family.filter(|_| show_os) {
+                let g = ui.painter().layout_no_wrap(os.to_string(), egui::FontId::proportional(11.5), pal.dim);
                 let (r, _) = ui.allocate_exact_size(egui::vec2(g.size().x + 32.0, 22.0), egui::Sense::hover());
                 ui.painter().rect(r, 11.0, pal.control, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
                 let mark = egui::Rect::from_center_size(egui::pos2(r.left() + 13.0, r.center().y), egui::vec2(13.0, 13.0));
                 crate::osicon::paint(ui.painter(), mark, fam, crate::osicon::color(fam), pal.control);
                 ui.painter().galley(egui::pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0), g, pal.dim);
-            } else if !t.os.is_empty() {
+            } else if show_os {
                 w::badge(ui, &t.os, pal.dim, pal.control, Some(pal.border), None);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if w::icon_button(ui, &pal, Icon::Code, "Commands").clicked() {
-                    t.side = !t.side;
-                }
-                if w::icon_button(ui, &pal, Icon::Search, "Find (Ctrl+Shift+F)").clicked() {
-                    t.find_open = !t.find_open;
-                }
-                if t.local.is_none() && t.target.is_some() && w::icon_button(ui, &pal, Icon::Folder, "Browse this server's files").clicked() {
-                    acts.push(Act::FilesFromTab(tab_id));
-                }
-                if w::icon_button(ui, &pal, Icon::Trash, "Clear scrollback").clicked() {
-                    t.parser.screen_mut().clear_scrollback();
-                    t.sel = None;
-                }
-                if t.state() == TabState::Down {
-                    if w::button_sized(ui, &pal, w::Kind::Primary, Some(Icon::Refresh), "Reconnect", 28.0).clicked() {
-                        acts.push(Act::Reconnect(tab_id));
-                    }
-                } else if t.state() == TabState::Live && w::icon_button(ui, &pal, Icon::Stop, "Disconnect").clicked() {
-                    t.backend = None;
-                    t.conn = Conn::Ended("Disconnected.".into());
-                }
-            });
         }
 
         // --- body ---
