@@ -556,19 +556,20 @@ impl TermTab {
             return;
         }
         for (abs, line) in self.all_lines() {
-            let l = expand_flags(&line).to_lowercase();
-            let chars: Vec<char> = l.chars().collect();
-            let qc: Vec<char> = q.chars().collect();
-            if qc.len() > chars.len() {
+            let lower = expand_flags(&line).to_lowercase();
+            let mut hits = lower.match_indices(q.as_str()).peekable();
+            if hits.peek().is_none() {
                 continue;
             }
-            let mut i = 0;
-            while i + qc.len() <= chars.len() {
-                if chars[i..i + qc.len()] == qc[..] {
-                    self.find_hits.push((abs, i as u16, qc.len() as u16));
-                    i += qc.len();
-                } else {
-                    i += 1;
+            if line.is_ascii() {
+                self.find_hits.extend(hits.map(|(i, _)| (abs, i as u16, q.len() as u16)));
+                continue;
+            }
+            let Some((cells, _)) = self.row_cells(abs) else { continue };
+            let columns = find_columns(&cells, &lower);
+            for (i, _) in hits {
+                if let (Some(&(start, _)), Some(&(_, end))) = (columns.get(i), columns.get(i + q.len() - 1)) {
+                    self.find_hits.push((abs, start, end - start));
                 }
             }
         }
@@ -616,6 +617,27 @@ impl TermTab {
         }
         Some(Sel { a: (abs, s as u16), b: (abs, e as u16) })
     }
+}
+
+// Match offsets are UTF-8 bytes in the lowercased row. Map each byte to
+// the columns of its complete grapheme so highlighting can't split it.
+fn find_columns(cells: &[String], lower: &str) -> Vec<(u16, u16)> {
+    let mut columns = Vec::with_capacity(lower.len());
+    for (col, text) in cells.iter().enumerate() {
+        if columns.len() >= lower.len() {
+            break;
+        }
+        let wide = cells.get(col + 1).is_some_and(String::is_empty);
+        let end = col + if wide { 2 } else { 1 };
+        let bytes: usize = text.chars().flat_map(char::to_lowercase).map(char::len_utf8).sum();
+        columns.resize(columns.len() + bytes, (col as u16, end as u16));
+    }
+    for (offset, grapheme) in lower.grapheme_indices(true) {
+        let Some(span) = columns.get_mut(offset..offset + grapheme.len()) else { break };
+        let bounds = (span[0].0, span[span.len() - 1].1);
+        span.fill(bounds);
+    }
+    columns
 }
 
 fn copy(ctx: &egui::Context, text: String) {
@@ -1591,8 +1613,44 @@ mod tests {
             assert_eq!(tab.selection_text(), format!("{flag}X"));
             tab.find = flag;
             tab.run_find();
-            assert_eq!(tab.find_hits.len(), 1);
+            assert_eq!(tab.find_hits, [(0, 0, 2)]);
+            tab.find = "x".into();
+            tab.run_find();
+            assert_eq!(tab.find_hits, [(0, 2, 1)]);
         }
+    }
+
+    #[test]
+    fn search_highlights_terminal_columns_and_whole_graphemes() {
+        let text = "AaX\r\nİ中e\u{301}👩🏽‍💻X🇮🇩X";
+        let mut tab = TermTab::demo("", "", "", text.as_bytes(), &Settings::default());
+        for (query, start, width) in [
+            ("i\u{307}", 0, 1),
+            ("中", 1, 2),
+            ("e", 3, 1),
+            ("👩🏽‍💻", 4, 6),
+            ("💻", 4, 6),
+            ("🇮🇩", 11, 2),
+            ("🇮🇩x", 11, 3),
+        ] {
+            tab.find = query.into();
+            tab.run_find();
+            assert_eq!(tab.find_hits, [(1, start, width)], "{query}");
+        }
+        tab.find = "x".into();
+        tab.run_find();
+        assert_eq!(tab.find_hits, [(0, 2, 1), (1, 10, 1), (1, 13, 1)]);
+    }
+
+    #[test]
+    fn search_maps_wide_cells_in_scrollback() {
+        let text = format!("中X中X{}", "\r\n".repeat(33));
+        let mut settings = Settings::default();
+        settings.scrollback = 100;
+        let mut tab = TermTab::demo("", "", "", text.as_bytes(), &settings);
+        tab.find = "x".into();
+        tab.run_find();
+        assert_eq!(tab.find_hits, [(-2, 2, 1), (-2, 5, 1)]);
     }
 
     #[test]
