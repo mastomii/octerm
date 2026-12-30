@@ -576,7 +576,11 @@ impl App {
                     if items.is_empty() {
                         ui.add_space(10.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("No matches. Type user@host:port to connect directly.").size(12.5).color(pal.faint));
+                            ui.label(egui::RichText::new("No results for this search").size(12.5).color(pal.dim));
+                            if w::secondary(ui, &pal, Some(Icon::Close), "Clear search").clicked() {
+                                query.clear();
+                                sel = 0;
+                            }
                         });
                         ui.add_space(10.0);
                     }
@@ -584,7 +588,9 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    let hints: &[(&str, &str)] = if matches!(items.get(sel).map(|it| &it.act), Some(PAction::Connect(_))) {
+                    let hints: &[(&str, &str)] = if items.is_empty() {
+                        &[("Esc", "close")]
+                    } else if matches!(items.get(sel).map(|it| &it.act), Some(PAction::Connect(_))) {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         &[("↑↓", "navigate"), ("Enter", "Terminal"), ("Shift+Enter", "Files"), ("Ctrl+Enter", "SFTP"), ("Esc", "close")]
                     } else {
