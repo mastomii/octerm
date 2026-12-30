@@ -326,22 +326,25 @@ pub fn password_field(ui: &mut Ui, pal: &Palette, text: &mut String, hint: &str,
 
 /// A search box: magnifier inside the field on the left.
 pub fn search_field(ui: &mut Ui, pal: &Palette, text: &mut String, hint: &str, width: f32, id: &str) -> Response {
-    let r = ui.add(
+    let mut r = ui.add(
         egui::TextEdit::singleline(text)
             .id(Id::new(("search", id)))
             .hint_text(hint)
-            .margin(egui::Margin { left: 32, right: 10, top: 7, bottom: 7 })
+            .margin(egui::Margin { left: 32, right: 32, top: 7, bottom: 7 })
             .desired_width(width),
     );
     let ir = Rect::from_center_size(pos2(r.rect.left() + 17.0, r.rect.center().y), vec2(14.0, 14.0));
     icons::paint(ui.painter(), ir, Icon::Search, pal.faint);
     if !text.is_empty() {
-        let cr = Rect::from_center_size(pos2(r.rect.right() - 15.0, r.rect.center().y), vec2(18.0, 18.0));
+        let cr = Rect::from_center_size(pos2(r.rect.right() - 16.0, r.rect.center().y), vec2(24.0, 24.0));
         let c = ui.interact(cr, Id::new(("search-clear", id)), Sense::click());
+        button_info(ui, pal, &c, "Clear search");
         ui.painter().rect_filled(cr, 5.0, pal.hover.gamma_multiply(motion::hover(ui, &c)));
-        icons::paint(ui.painter(), cr.shrink(4.0), Icon::Close, pal.dim);
+        icons::paint(ui.painter(), cr.shrink(6.0), Icon::Close, pal.dim);
         if c.clicked() {
             text.clear();
+            r.mark_changed();
+            r.request_focus();
         }
     }
     r
