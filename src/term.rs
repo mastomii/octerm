@@ -372,13 +372,12 @@ impl vt100::Callbacks for Cb {
         match (i1, c) {
             // DSR: status report and cursor position report.
             (None, 'n') if first == 5 => self.replies.extend_from_slice(b"\x1b[0n"),
-            (None, 'n') if first == 6 => {
+            (prefix @ (None | Some(b'?')), 'n') if first == 6 => {
                 let (row, col) = screen.cursor_position();
-                self.replies.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
-            }
-            (Some(b'?'), 'n') if first == 6 => {
-                let (row, col) = screen.cursor_position();
-                self.replies.extend_from_slice(format!("\x1b[?{};{}R", row + 1, col + 1).as_bytes());
+                // Pending wrap is an internal position one past the last visible column.
+                let col = col.min(screen.size().1.get() - 1) + 1;
+                let private = if prefix.is_some() { "?" } else { "" };
+                self.replies.extend_from_slice(format!("\x1b[{private}{};{col}R", row + 1).as_bytes());
             }
             // Primary device attributes: a VT220-class terminal with ANSI colour.
             (None, 'c') if first == 0 => self.replies.extend_from_slice(b"\x1b[?62;22c"),
@@ -390,6 +389,17 @@ impl vt100::Callbacks for Cb {
 }
 
 pub type Parser = vt100::Parser<Cb>;
+
+#[test]
+fn cursor_reports_stay_inside_the_margin_without_forcing_wrap() {
+    for text in ["12345678", "123456👩🏽‍💻", "123456🇮🇩"] {
+        let mut parser = new_parser(2, 8, 0);
+        parser.process(text.as_bytes());
+        parser.process(b"\x1b[6n\x1b[?6nX\x1b[6n");
+        assert_eq!(parser.callbacks().replies, b"\x1b[1;8R\x1b[?1;8R\x1b[2;2R");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "X");
+    }
+}
 
 pub fn new_parser(rows: u16, cols: u16, scrollback: usize) -> Parser {
     vt100::Parser::new_with_callbacks(
