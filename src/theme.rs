@@ -264,14 +264,17 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
     put(&mut fonts, "inter-semi", FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")));
     let dir = fonts_dir();
     let load = |name: &str| std::fs::read(dir.join(name)).ok();
-    let mut fallback: Vec<String> = Vec::new();
-    if let Some(b) = load("segoeui.ttf") {
-        put(&mut fonts, "segoe", FontData::from_owned(b));
-        fallback.push("segoe".into());
-    }
-    if let Some(b) = load("seguisym.ttf") {
-        put(&mut fonts, "symbols", FontData::from_owned(b));
-        fallback.push("symbols".into());
+    // Share the font bytes across families and terminal font changes. CJK
+    // collections in particular can be tens of megabytes each.
+    static FALLBACKS: std::sync::OnceLock<Vec<FontData>> = std::sync::OnceLock::new();
+    let mut fallback = Vec::new();
+    let faces = FALLBACKS.get_or_init(|| {
+        crate::fontscan::fallbacks().iter().filter_map(|p| std::fs::read(p).ok().map(FontData::from_owned)).collect()
+    });
+    for (i, face) in faces.iter().enumerate() {
+        let name = format!("fallback-{i}");
+        put(&mut fonts, &name, face.clone());
+        fallback.push(name);
     }
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let builtin_mono = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
@@ -279,6 +282,7 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
         let mut v = vec![first.to_string()];
         v.extend(fallback.iter().cloned());
         v.extend(defaults.iter().cloned());
+        v.push("Hack".into()); // Box drawing characters on systems without symbol fonts.
         v
     };
     fonts.families.insert(FontFamily::Proportional, chain("inter"));
@@ -323,9 +327,8 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
     // ("normal") hinting also fits them horizontally, which squeezes and breaks letters such as
     // a, e and s apart at 100% display scale; no hinting at all turns them blurry.
     for fd in fonts.font_data.values_mut() {
-        let mut d = (**fd).clone();
+        let d = Arc::make_mut(fd);
         d.tweak.hinting_target = egui::epaint::text::HintingTarget::Smooth(egui::epaint::text::SmoothHinting { light: true, symmetric_rendering: false, preserve_linear_metrics: false });
-        *fd = Arc::new(d);
     }
     term.extend(fallback.iter().cloned());
     term_bold.extend(fallback.iter().cloned());
@@ -333,6 +336,32 @@ pub fn install_fonts(ctx: &Context, mono: &str) -> bool {
     fonts.families.insert(FontFamily::Name("term-bold".into()), term_bold);
     ctx.set_fonts(fonts);
     has_bold
+}
+
+#[test]
+fn fallback_glyphs_reach_interface_and_both_terminal_faces() {
+    let ctx = Context::default();
+    install_fonts(&ctx, BUILTIN_MONO);
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        ui.fonts_mut(|fonts| {
+            for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("semibold".into()), FontFamily::Name("term".into()), FontFamily::Name("term-bold".into())] {
+                let font = egui::FontId::new(14.0, family);
+                assert!(fonts.has_glyphs(&font, "éΩЖ─│😀🚀"));
+                for (name, sample) in [
+                    ("msyh.ttc", "中文日本語"),
+                    ("malgun.ttf", "한국어"),
+                    ("leelawui.ttf", "ไทย"),
+                    ("nirmala.ttc", "हबতత"),
+                    ("JetBrainsMonoNerdFontMono-Regular.ttf", ""),
+                ] {
+                    if crate::fontscan::fallbacks().iter().any(|p| p.file_name().is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))) {
+                        assert!(fonts.has_glyphs(&font, sample), "missing {sample} from {name} in {font:?}");
+                    }
+                }
+            }
+        });
+    });
+    output.textures_delta.clear();
 }
 
 /// Colour for a host tag. Well-known environment names get fixed hues, the rest a stable

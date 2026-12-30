@@ -17,10 +17,23 @@ pub struct MonoFont {
 /// Fonts that claim a fixed pitch but are symbol or pictograph sets.
 const SKIP: &[&str] = &["marlett", "webdings", "wingdings", "symbol", "mt extra", "holomdl2", "segoe mdl2", "segoe fluent", "bookshelf", "ms reference specialty"];
 
+struct Fonts {
+    mono: Vec<MonoFont>,
+    fallbacks: Vec<PathBuf>,
+}
+
+fn installed() -> &'static Fonts {
+    static LIST: OnceLock<Fonts> = OnceLock::new();
+    LIST.get_or_init(scan)
+}
+
 /// All monospace families, sorted by name. Scanned once, on first use.
 pub fn all() -> &'static [MonoFont] {
-    static LIST: OnceLock<Vec<MonoFont>> = OnceLock::new();
-    LIST.get_or_init(scan)
+    &installed().mono
+}
+
+pub fn fallbacks() -> &'static [PathBuf] {
+    &installed().fallbacks
 }
 
 fn dirs() -> Vec<PathBuf> {
@@ -51,8 +64,9 @@ struct Face {
     path: PathBuf,
 }
 
-fn scan() -> Vec<MonoFont> {
+fn scan() -> Fonts {
     let mut faces: Vec<Face> = Vec::new();
+    let mut paths = std::collections::BTreeMap::new();
     let mut stack = dirs();
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
@@ -63,6 +77,9 @@ fn scan() -> Vec<MonoFont> {
                 continue;
             }
             let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "ttc" | "otf" | "ttf") {
+                paths.insert(e.file_name().to_string_lossy().to_lowercase(), path.clone());
+            }
             if ext != "ttf" && ext != "otf" {
                 continue;
             }
@@ -85,14 +102,36 @@ fn scan() -> Vec<MonoFont> {
             .min_by_key(|f| (f.weight as i32 - target as i32).abs())
             .map(|f| f.path.clone())
     };
-    names
+    let mono = names
         .into_iter()
         .filter_map(|name| {
             let regular = pick(&name, 400, 300, 500)?;
             let bold = pick(&name, 700, 600, 800);
             Some(MonoFont { name, regular, bold })
         })
-        .collect()
+        .collect();
+
+    // One outline font per script when available. Face 0 of these collections
+    // covers that script. Bitmap-only emoji fonts need a different renderer.
+    let groups: &[&[&str]] = &[
+        &["segoeui.ttf", "arial unicode.ttf", "dejavusans.ttf"],
+        &["seguisym.ttf", "apple symbols.ttf", "notosanssymbols2-regular.ttf"],
+        &["seguiemj.ttf", "notoemoji-regular.ttf", "symbola.ttf"],
+        &["msyh.ttc", "simsun.ttc", "pingfang.ttc", "notosanscjk-regular.ttc", "wqy-zenhei.ttc", "yugothr.ttc", "msgothic.ttc"],
+        &["malgun.ttf", "apple sd gothic neo.ttc", "nanumgothic.ttf"],
+        &["leelawui.ttf", "notosansthai-regular.ttf", "thonburi.ttc"],
+        &["nirmala.ttc", "notosansdevanagari-regular.ttf", "devanagari sangam mn.ttc"],
+        &["javatext.ttf", "notosansjavanese-regular.ttf"],
+        &["ebrima.ttf", "notosansethiopic-regular.ttf"],
+    ];
+    let mut fallbacks: Vec<_> = groups.iter().filter_map(|group| group.iter().find_map(|&name| paths.get(name))).cloned().collect();
+    // Keep private-use icons behind normal text, including when a plain terminal font is selected.
+    if let Some(path) = paths.get("symbolsnerdfontmono-regular.ttf").or_else(|| {
+        paths.iter().find(|(name, _)| name.ends_with("nerdfontmono-regular.ttf")).map(|(_, path)| path)
+    }) {
+        fallbacks.push(path.clone());
+    }
+    Fonts { mono, fallbacks }
 }
 
 fn be16(b: &[u8], at: usize) -> Option<u16> {
