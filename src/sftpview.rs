@@ -156,6 +156,7 @@ pub struct SftpTab {
     pub conn: SConn,
     pub remote: Pane,
     pub local: Pane,
+    remote_active: bool,
     pub jobs: Vec<JobView>,
     next_job: u64,
     dialog: Option<Dialog>,
@@ -225,6 +226,7 @@ impl SftpTab {
             worker: None,
             conn: SConn::Connecting("Connecting…".into()),
             remote: Pane::default(),
+            remote_active: true,
             local: Pane { path: sftp::local_home(), ..Default::default() },
             jobs: Vec::new(),
             next_job: 1,
@@ -248,6 +250,7 @@ impl SftpTab {
             worker: None,
             conn: SConn::Ready,
             remote: Pane { path: remote_path.into(), entries: remote, ..Default::default() },
+            remote_active: true,
             local: Pane { path: sftp::local_home(), ..Default::default() },
             jobs: Vec::new(),
             next_job: 1,
@@ -740,10 +743,22 @@ fn crumbs(path: &str, remote: bool) -> Vec<(String, String)> {
     v
 }
 
+fn pane_focus(ui: &Ui, remote_active: &mut bool, local: Rect, remote: Rect) {
+    if ui.input(|i| i.pointer.any_pressed()) {
+        if ui.rect_contains_pointer(local) {
+            *remote_active = false;
+        } else if ui.rect_contains_pointer(remote) {
+            *remote_active = true;
+        }
+    } else if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6)) {
+        *remote_active = !*remote_active;
+    }
+}
+
 /// One file list with its header. Returns what the user asked for.
 /// `files`: the pane is the whole file manager (server only); `clip` is how many entries are cut.
 #[allow(clippy::too_many_arguments)]
-fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, id: &str, other_ready: bool, files: Option<(&str, usize)>) -> Vec<PAct> {
+fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, id: &str, other_ready: bool, files: Option<(&str, usize)>, active: bool) -> Vec<PAct> {
     let mut out = Vec::new();
     let full = ui.max_rect();
     let previous_filter = p.filter.clone();
@@ -757,7 +772,10 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
             Some((t, _)) => t.to_string(),
             None => if remote { "Remote" } else { "Local" }.to_string(),
         };
-        ui.label(egui::RichText::new(title).font(theme::semibold(13.5)).color(pal.text));
+        let label = ui.label(egui::RichText::new(title).font(theme::semibold(13.5)).color(pal.text));
+        if files.is_none() {
+            label.on_hover_text("F6 switches between Local and Remote");
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let selected = ready && p.error.is_empty() && !p.sel.is_empty();
@@ -896,7 +914,8 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         if remote {
             pnt.text(pos2(px, head.center().y), Align2::LEFT_CENTER, "PERMISSIONS", f, pal.faint);
         }
-        pnt.rect_stroke(list_rect, 8.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+        let border = if active && files.is_none() { pal.accent } else { pal.border };
+        pnt.rect_stroke(list_rect, 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
     }
     let body = Rect::from_min_max(pos2(list_rect.left() + 1.0, head.bottom()), list_rect.max - vec2(1.0, 1.0));
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -1037,7 +1056,7 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
         }
     });
     // Keyboard: Delete, Backspace (up), F2, Enter.
-    if ui.rect_contains_pointer(full) && !ui.ctx().egui_wants_keyboard_input() {
+    if active && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
         let sel = p.selected();
         ui.input(|i| {
             if i.key_pressed(egui::Key::Delete) && !sel.is_empty() {
@@ -1103,16 +1122,26 @@ impl App {
             (l, Rect::from_min_size(pos2(l.right() + gap, content.top()), vec2(half, content.height())))
         };
 
+        let overlay = s.dialog.is_some() || s.editor.is_some() || !self.asks.is_empty() || egui::Popup::is_any_open(&ctx)
+            || self.v.confirm.is_some() || self.v.palette.is_some() || self.v.snippet_run.is_some()
+            || self.sync.dialog.is_some() || self.lock.dialog.is_some() || self.v.host_editor.is_some()
+            || self.v.group_editor.is_some() || self.v.ssh_import.is_some() || self.v.key_dialog.is_some()
+            || self.v.key_install.is_some() || self.v.snippet_editor.is_some() || self.v.pf_editor.is_some() || self.v.log_view.is_some();
+        if !s.files && !overlay {
+            pane_focus(ui, &mut s.remote_active, lrect, rrect);
+        }
+        // Enter can dismiss a path/filter field before the list processes keys.
+        let keyboard = !overlay && !ctx.egui_wants_keyboard_input() && s.local.path_edit.is_none() && s.remote.path_edit.is_none();
         let lacts = if s.files {
             Vec::new()
         } else {
             let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(lrect).layout(egui::Layout::top_down(egui::Align::Min)));
-            pane_ui(&mut lui, &pal, &mut s.local, false, true, &format!("l{}", tab_id), ready, None)
+            pane_ui(&mut lui, &pal, &mut s.local, false, true, &format!("l{}", tab_id), ready, None, keyboard && !s.remote_active)
         };
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rrect).layout(egui::Layout::top_down(egui::Align::Min)));
         let files_title = format!("Files on {}", s.title);
         let files = if s.files { Some((files_title.as_str(), s.clip.len())) } else { None };
-        let racts = pane_ui(&mut rui, &pal, &mut s.remote, true, ready, &format!("r{}", tab_id), true, files);
+        let racts = pane_ui(&mut rui, &pal, &mut s.remote, true, ready, &format!("r{}", tab_id), true, files, keyboard && (s.files || s.remote_active));
         for a in lacts {
             s.handle(false, a, &ctx);
         }
@@ -1539,6 +1568,25 @@ impl App {
             self.request_close(tab_id);
         }
     }
+}
+
+#[test]
+fn sftp_focus_stays_on_clicked_pane_until_switched() {
+    use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let left = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+    let right = left.translate(vec2(220.0, 0.0));
+    let mut remote = true;
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| pane_focus(ui, &mut remote, left, right));
+        output.textures_delta.clear();
+        remote
+    };
+    let click = |pressed| Event::PointerButton { pos: left.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(vec![]);
+    assert!(!frame(vec![Event::PointerMoved(left.center()), click(true)]));
+    assert!(!frame(vec![click(false), Event::PointerMoved(right.center())]));
+    assert!(frame(vec![Event::Key { key: Key::F6, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]));
 }
 
 #[test]
