@@ -891,27 +891,27 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
 
     // Column header.
     let list_rect = Rect::from_min_max(ui.cursor().min, full.max);
-    let cols = |r: Rect| {
-        let size_w = 84.0;
-        let date_w = 132.0;
-        let perm_w = if remote { 96.0 } else { 0.0 };
-        let right = r.right() - 10.0;
-        let perm_x = right - perm_w;
-        let date_x = perm_x - date_w;
-        let size_x = date_x - size_w;
-        (r.left() + 12.0, size_x, date_x, perm_x)
-    };
+    // Reserve room for the icon, filename and size before adding optional columns.
+    let nx = list_rect.left() + 12.0;
+    let name_x = nx + 26.0;
+    let right = list_rect.right() - 10.0;
+    let spare = right - name_x - 144.0 - 100.0;
+    let show_date = spare >= 132.0;
+    let show_perm = remote && spare >= 132.0 + 96.0;
+    let px = right - if show_perm { 96.0 } else { 0.0 };
+    let dx = px - if show_date { 132.0 } else { 0.0 };
+    let size_right = dx - 12.0;
     let head = Rect::from_min_size(list_rect.min, vec2(list_rect.width(), 26.0));
     {
         let pnt = ui.painter();
         pnt.rect_filled(head, egui::CornerRadius { nw: 8, ne: 8, ..Default::default() }, pal.control);
-        let (nx, sx, dx, px) = cols(head);
         let f = theme::semibold(11.0);
-        pnt.text(pos2(nx + 26.0, head.center().y), Align2::LEFT_CENTER, "NAME", f.clone(), pal.faint);
-        pnt.text(pos2(dx - 12.0, head.center().y), Align2::RIGHT_CENTER, "SIZE", f.clone(), pal.faint);
-        pnt.text(pos2(dx, head.center().y), Align2::LEFT_CENTER, "MODIFIED", f.clone(), pal.faint);
-        let _ = sx;
-        if remote {
+        pnt.text(pos2(name_x, head.center().y), Align2::LEFT_CENTER, "NAME", f.clone(), pal.faint);
+        pnt.text(pos2(size_right, head.center().y), Align2::RIGHT_CENTER, "SIZE", f.clone(), pal.faint);
+        if show_date {
+            pnt.text(pos2(dx, head.center().y), Align2::LEFT_CENTER, "MODIFIED", f.clone(), pal.faint);
+        }
+        if show_perm {
             pnt.text(pos2(px, head.center().y), Align2::LEFT_CENTER, "PERMISSIONS", f, pal.faint);
         }
         let border = if active && files.is_none() { pal.accent } else { pal.border };
@@ -953,23 +953,37 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
             let h = motion::hover(ui, &resp);
             let fill = if selected { pal.selection } else { pal.hover.gamma_multiply(h) };
             ui.painter().rect_filled(r.shrink2(vec2(4.0, 1.0)), 6.0, fill);
-            let (nx, _sx, dx, px) = cols(r);
             let icon = if e.is_dir { Icon::Folder } else { Icon::File };
             icons::paint(ui.painter(), Rect::from_center_size(pos2(nx + 8.0, r.center().y), vec2(16.0, 16.0)), icon, if e.is_dir { pal.accent } else { pal.dim });
-            let name_w = (dx - 100.0 - (nx + 26.0)).max(40.0);
+            let mut name_w = dx - 100.0 - name_x;
+            if !e.is_dir {
+                let size = ui.painter().text(pos2(size_right, r.center().y), Align2::RIGHT_CENTER, w::fmt_bytes(e.size), egui::FontId::proportional(12.0), pal.dim);
+                name_w = name_w.min(size.left() - 12.0 - name_x);
+            }
             let mut name = e.name.clone();
             if e.is_link {
                 name.push_str("  ↗");
             }
-            let g = ui.painter().layout(name, egui::FontId::proportional(13.0), pal.text, f32::INFINITY);
-            ui.painter().with_clip_rect(Rect::from_min_size(pos2(nx + 26.0, r.top()), vec2(name_w, r.height()))).galley(pos2(nx + 26.0, r.center().y - g.size().y / 2.0), g, pal.text);
-            if !e.is_dir {
-                ui.painter().text(pos2(dx - 12.0, r.center().y), Align2::RIGHT_CENTER, w::fmt_bytes(e.size), egui::FontId::proportional(12.0), pal.dim);
-            }
-            if e.mtime > 0 {
+            let font = egui::FontId::proportional(13.0);
+            let shown = w::elide(ui.painter(), &name, &font, name_w);
+            let resp = if shown != name || !show_date || (remote && !show_perm) {
+                resp.on_hover_ui(|ui| {
+                    ui.label(&name);
+                    if e.mtime > 0 {
+                        ui.label(format!("Modified  {}", w::fmt_date(e.mtime * 1000)));
+                    }
+                    if remote && e.perm.is_some() {
+                        ui.monospace(sftp::fmt_mode(e.perm));
+                    }
+                })
+            } else {
+                resp
+            };
+            ui.painter().with_clip_rect(r).text(pos2(name_x, r.center().y), Align2::LEFT_CENTER, shown, font, pal.text);
+            if show_date && e.mtime > 0 {
                 ui.painter().text(pos2(dx, r.center().y), Align2::LEFT_CENTER, w::fmt_date(e.mtime * 1000), egui::FontId::proportional(12.0), pal.dim);
             }
-            if remote {
+            if show_perm {
                 ui.painter().text(pos2(px, r.center().y), Align2::LEFT_CENTER, sftp::fmt_mode(e.perm), egui::FontId::monospace(11.5), pal.faint);
             }
             if resp.clicked() {
