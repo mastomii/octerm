@@ -267,6 +267,7 @@ impl russh_sftp::server::Handler for Fs {
             .write(flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND))
             .append(flags.contains(OpenFlags::APPEND))
             .create(flags.contains(OpenFlags::CREATE))
+            .create_new(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE))
             .truncate(flags.contains(OpenFlags::TRUNCATE))
             .open(self.local(&filename))
             .map_err(io_code)?;
@@ -502,6 +503,13 @@ fn sftp_round_trip(port: u16, root: &Path) {
     };
     let first = listing(&w, "/");
     assert!(first.iter().any(|e| e.name == "docs" && e.is_dir), "home listing");
+
+    w.send(Cmd::Touch("/docs/new.txt".into()));
+    assert!(listing(&w, "/docs").iter().any(|e| e.name == "new.txt" && e.size == 0));
+    w.send(Cmd::Touch("/docs/readme.txt".into()));
+    let ev = wait_for(&w.rx, 10, |e| matches!(e, Event::TouchFailed { .. } | Event::Info(_) | Event::Error(_)));
+    assert!(matches!(ev.last(), Some(Event::TouchFailed { path, .. }) if path == "/docs/readme.txt"));
+    assert_eq!(std::fs::read_to_string(root.join("docs/readme.txt")).unwrap(), "hello from the server\n");
 
     w.send(Cmd::Mkdir("/up".into()));
     let l = listing(&w, "/");

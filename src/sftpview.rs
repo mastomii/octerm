@@ -344,6 +344,12 @@ impl SftpTab {
                     self.remote.sel.retain(|p| paths.contains(p));
                 }
                 Event::Info(m) => notes.push((m, ToastKind::Success)),
+                Event::TouchFailed { path, msg } => {
+                    if self.dialog.is_none() && self.remote.path == sftp::parent(&path) {
+                        self.dialog = Some(Dialog::Touch { name: sftp::file_name(&path) });
+                    }
+                    notes.push((format!("Cannot create {}: {}", path, msg), ToastKind::Error));
+                }
                 Event::Error(e) => {
                     self.remote.loading = false;
                     notes.push((e, ToastKind::Error));

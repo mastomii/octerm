@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::conn::{self, Asker, Target};
@@ -48,6 +49,7 @@ pub enum Event {
     Listing { path: String, entries: Vec<Entry>, background: bool },
     Info(String),
     Error(String),
+    TouchFailed { path: String, msg: String },
     Job { job: u64, done: u64, total: u64, current: String },
     JobDone { job: u64, ok: bool, msg: String },
     Text { path: String, text: String },
@@ -123,13 +125,22 @@ pub fn spawn(t: Target, asker: Asker, ctx: egui::Context) -> Worker {
                     }
                     Err(e) => out.send(Event::Error(format!("Cannot create {}: {}", p, e))),
                 },
-                Cmd::Touch(p) => match sftp.create(p.clone()).await {
+                Cmd::Touch(p) => match sftp.open_with_flags(p.clone(), OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE).await {
                     Ok(mut f) => {
-                        let _ = f.shutdown().await;
-                        out.send(Event::Info(format!("Created {}", file_name(&p))));
+                        match f.shutdown().await {
+                            Ok(()) => out.send(Event::Info(format!("Created {}", file_name(&p)))),
+                            Err(e) => out.send(Event::TouchFailed { path: p.clone(), msg: e.to_string() }),
+                        }
                         list(&sftp, &parent(&p), &out).await;
                     }
-                    Err(e) => out.send(Event::Error(format!("Cannot create {}: {}", p, e))),
+                    Err(e) => {
+                        let msg = if sftp.try_exists(p.clone()).await.unwrap_or(false) {
+                            "That name is already taken.".to_string()
+                        } else {
+                            e.to_string()
+                        };
+                        out.send(Event::TouchFailed { path: p, msg });
+                    }
                 },
                 Cmd::Rename(a, b) => match sftp.rename(a.clone(), b.clone()).await {
                     Ok(_) => {
