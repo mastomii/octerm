@@ -1,5 +1,5 @@
 //! End to end: the real `cloud/worker.js` on Node's SQLite (`cloud/devserver.mjs`), two devices,
-//! set-up, pairing, merging, deletes, recovery and removing a device. Skipped when Node is missing.
+//! set-up, pairing, merging, deletes, recovery and removing a device. Skipped locally without Node.
 
 use super::api::{ApiError, Worker};
 use super::*;
@@ -15,16 +15,32 @@ struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 fn server() -> Option<Server> {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/cloud/devserver.mjs");
-    let mut child = Command::new("node").arg(script).arg("0").stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().ok()?;
-    let mut line = String::new();
-    BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-    let port = line.trim().strip_prefix("listening ")?.to_string();
-    Some(Server { child, url: format!("http://127.0.0.1:{}", port) })
+    let child = match Command::new("node").arg(script).arg("0").stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => return None,
+        Err(e) => panic!("Could not start node {script}: {e}"),
+    };
+    // Own the child before checking readiness so a failed startup also kills and reaps it.
+    let mut server = Server { child, url: String::new() };
+    let stdout = server.child.stdout.take().expect("piped worker stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(15))
+        .expect("No startup response from cloud/devserver.mjs")
+        .expect("cloud/devserver.mjs exited before listening. Check Node's SQLite support and stderr")
+        .expect("Could not read worker startup response");
+    let port = line.strip_prefix("listening ").and_then(|s| s.parse::<u16>().ok()).filter(|&p| p != 0)
+        .unwrap_or_else(|| panic!("Unexpected worker startup response: {line:?}"));
+    server.url = format!("http://127.0.0.1:{port}");
+    Some(server)
 }
 
 /// Set up through the dev server's D1 query endpoint, the way `provision` does through Cloudflare.
