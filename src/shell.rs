@@ -182,8 +182,15 @@ impl App {
             w::wordmark_centred(&mut bui, &pal, 15.0);
         }
         let inner = Rect::from_min_max(pos2(rect.left() + 12.0, brand.bottom()), pos2(rect.right() - 8.0, rect.bottom() - 10.0));
+        let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 78.0), inner.max);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
         let ui = &mut ui;
+        // Short windows need room for sessions. Keep the navigation hit targets full size.
+        let compact = rect.height() < 700.0;
+        if compact {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 17.0;
+        }
 
         // Quick connect.
         let (qr, qresp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -198,7 +205,7 @@ impl App {
         if qresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.v.palette = Some(crate::dialogs::CmdPalette::default());
         }
-        ui.add_space(14.0);
+        ui.add_space(if compact { 8.0 } else { 14.0 });
 
         // Navigation.
         let vault_active = self.active.is_none();
@@ -216,7 +223,7 @@ impl App {
             let r = nav_row(ui, &pal, page.icon(), page.title(), count, vault_active && self.page == page, page == Page::Forwards && running > 0);
             rows.push((page, r));
         }
-        ui.add_space(10.0);
+        ui.add_space(if compact { 6.0 } else { 10.0 });
         section_label(ui, &pal, "Activity");
         let r = nav_row(ui, &pal, Icon::History, "History", Some(self.db.logs.len()), vault_active && self.page == Page::History, false);
         rows.push((Page::History, r));
@@ -234,7 +241,7 @@ impl App {
         }
 
         // Open sessions.
-        ui.add_space(10.0);
+        ui.add_space(if compact { 6.0 } else { 10.0 });
         section_label(ui, &pal, "Sessions");
         let mut activate = None;
         let mut close = None;
@@ -244,9 +251,8 @@ impl App {
                 ui.label(egui::RichText::new("No open sessions").size(12.5).color(pal.faint));
             });
         }
-        let footer_h = 92.0;
-        let list_h = (ui.available_height() - footer_h).max(40.0);
-        egui::ScrollArea::vertical().id_salt("side-sessions").max_height(list_h).show(ui, |ui| {
+        let list_h = (foot.top() - 14.0 - ui.cursor().top()).max(0.0);
+        egui::ScrollArea::vertical().id_salt("side-sessions").min_scrolled_height(0.0).max_height(list_h).show(ui, |ui| {
             for t in self.tabs.iter() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
                 let on = self.active == Some(t.id);
@@ -290,7 +296,6 @@ impl App {
         }
 
         // Footer: settings, theme, status.
-        let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 78.0), inner.max);
         let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::top_down(egui::Align::Min)));
         ui.painter().line_segment([pos2(foot.left() + 4.0, foot.top() - 6.0), pos2(foot.right() - 4.0, foot.top() - 6.0)], Stroke::new(1.0, pal.border));
         let sr = nav_row(&mut fui, &pal, Icon::Settings, "Settings", None, vault_active && self.page == Page::Settings, false);
