@@ -228,8 +228,9 @@ impl App {
                 }
             } else if groups.is_empty() {
                 ui.add_space(30.0);
-                let (title, text) = if q.is_empty() { ("This group is empty", "Create a server here, or move servers into the group from their editor.") } else { ("No servers match", "Try a part of the name, address, user or a tag.") };
-                if w::empty_state(ui, &pal, if q.is_empty() { Icon::Folder } else { Icon::Search }, title, text, if q.is_empty() { Some(("New server", Icon::Plus)) } else { None }) {
+                if !q.is_empty() {
+                    w::no_matches(ui, &pal, &mut self.v.host_search);
+                } else if w::empty_state(ui, &pal, Icon::Folder, "This group is empty", "Create a server here, or move servers into the group from their editor.", Some(("New server", Icon::Plus))) {
                     self.new_host();
                 }
             }

@@ -775,8 +775,10 @@ pub fn empty_state(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, text: &s
         icons::paint(ui.painter(), rect.shrink(16.0), icon, pal.accent);
         ui.add_space(12.0);
         ui.label(RichText::new(title).font(theme::semibold(16.0)).color(pal.text));
-        ui.add_space(2.0);
-        ui.label(RichText::new(text).size(13.0).color(pal.dim));
+        if !text.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(text).size(13.0).color(pal.dim));
+        }
         if let Some((label, ic)) = action {
             ui.add_space(12.0);
             if primary(ui, pal, Some(ic), label).clicked() {
@@ -785,6 +787,12 @@ pub fn empty_state(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, text: &s
         }
     });
     clicked
+}
+
+pub fn no_matches(ui: &mut Ui, pal: &Palette, query: &mut String) {
+    if empty_state(ui, pal, Icon::Search, "No results for this search", "", Some(("Clear search", Icon::Close))) {
+        query.clear();
+    }
 }
 
 // --- overlays --------------------------------------------------------------------------

@@ -121,6 +121,9 @@ impl App {
         ui.add_space(12.0);
         let q = self.v.key_search.to_lowercase();
         let keys: Vec<_> = self.db.keys.iter().filter(|k| q.is_empty() || k.label.to_lowercase().contains(&q) || k.algorithm.to_lowercase().contains(&q) || k.comment.to_lowercase().contains(&q)).cloned().collect();
+        if keys.is_empty() {
+            return w::no_matches(ui, &pal, &mut self.v.key_search);
+        }
         let mut edit = None;
         let mut del = None;
         let mut install = None;
@@ -676,6 +679,9 @@ impl App {
         ui.add_space(12.0);
         let q = self.v.snippet_search.to_lowercase();
         let list: Vec<Snippet> = self.db.snippets.iter().filter(|s| q.is_empty() || s.label.to_lowercase().contains(&q) || s.script.to_lowercase().contains(&q) || s.description.to_lowercase().contains(&q)).cloned().collect();
+        if list.is_empty() {
+            return w::no_matches(ui, &pal, &mut self.v.snippet_search);
+        }
         let mut edit = None;
         let mut del = None;
         let mut run = None;
@@ -816,6 +822,9 @@ impl App {
         ui.add_space(12.0);
         let q = self.v.known_search.to_lowercase();
         let mut list: Vec<_> = self.db.known_hosts.iter().filter(|k| q.is_empty() || k.host.to_lowercase().contains(&q) || k.fingerprint.to_lowercase().contains(&q)).cloned().collect();
+        if list.is_empty() {
+            return w::no_matches(ui, &pal, &mut self.v.known_search);
+        }
         list.sort_by(|a, b| a.host.cmp(&b.host));
         let mut del = None;
         egui::ScrollArea::vertical().id_salt("known").auto_shrink([false, false]).show(ui, |ui| {
@@ -890,6 +899,9 @@ impl App {
         ui.add_space(12.0);
         let q = self.v.history_search.to_lowercase();
         let mut list: Vec<_> = self.db.logs.iter().filter(|l| q.is_empty() || l.host_label.to_lowercase().contains(&q)).cloned().collect();
+        if list.is_empty() {
+            return w::no_matches(ui, &pal, &mut self.v.history_search);
+        }
         list.sort_by_key(|l| std::cmp::Reverse(l.started));
         let mut open = None;
         let mut del = None;
@@ -970,6 +982,9 @@ impl App {
             })
             .cloned()
             .collect();
+        if list.is_empty() {
+            return w::no_matches(ui, &pal, &mut self.v.access_search);
+        }
         list.sort_by_key(|a| std::cmp::Reverse(a.started));
         let mut again = None;
         egui::ScrollArea::vertical().id_salt("acc").auto_shrink([false, false]).show(ui, |ui| {
