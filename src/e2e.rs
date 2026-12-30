@@ -549,7 +549,15 @@ fn sftp_round_trip(port: u16, root: &Path) {
         Some(Event::Error(e)) => panic!("read text: {}", e),
         _ => unreachable!(),
     }
+    std::fs::write(root.join("fail-publish"), b"").unwrap();
     w.send(Cmd::WriteText("/docs/readme.txt".into(), "edited\n".into()));
+    let failed = wait_for(&w.rx, 10, |e| matches!(e, Event::TextSaved { .. }));
+    assert!(matches!(failed.last(), Some(Event::TextSaved { result: Err(_), .. })));
+    assert_eq!(std::fs::read_to_string(root.join("docs/readme.txt")).unwrap(), "hello from the server\n");
+    std::fs::remove_file(root.join("fail-publish")).unwrap();
+    w.send(Cmd::WriteText("/docs/readme.txt".into(), "edited\n".into()));
+    let saved = wait_for(&w.rx, 10, |e| matches!(e, Event::TextSaved { .. }));
+    assert!(matches!(saved.last(), Some(Event::TextSaved { path, result: Ok(text) }) if path == "/docs/readme.txt" && text == "edited\n"));
     listing(&w, "/docs");
     assert_eq!(std::fs::read_to_string(root.join("docs/readme.txt")).unwrap(), "edited\n");
 

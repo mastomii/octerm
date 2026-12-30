@@ -421,6 +421,14 @@ impl App {
     }
 
     pub fn request_close(&mut self, id: u64) {
+        if let Some(i) = self.tab_index(id) {
+            if let TabKind::Sftp(s) = &mut self.tabs[i].kind {
+                if s.editor.as_mut().is_some_and(|ed| ed.guard_close()) {
+                    self.active = Some(id);
+                    return;
+                }
+            }
+        }
         let live = self.tab_index(id).map(|i| self.tabs[i].state() == TabState::Live).unwrap_or(false);
         let is_term = self.tab_index(id).map(|i| matches!(self.tabs[i].kind, TabKind::Term(_))).unwrap_or(false);
         if live && is_term && self.db.settings.confirm_close {

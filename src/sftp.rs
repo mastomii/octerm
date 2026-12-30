@@ -54,6 +54,7 @@ pub enum Event {
     Job { job: u64, done: u64, total: u64, current: String },
     JobDone { job: u64, ok: bool, msg: String },
     Text { path: String, text: String },
+    TextSaved { path: String, result: Result<String, String> },
     Failed(String),
     Closed,
 }
@@ -219,19 +220,17 @@ pub fn spawn(t: Target, asker: Asker, ctx: egui::Context) -> Worker {
                     }
                 }
                 Cmd::WriteText(p, text) => {
-                    let r = async {
-                        let mut f = sftp.create(p.clone()).await?;
-                        f.write_all(text.as_bytes()).await.map_err(|e| russh_sftp::client::error::Error::IO(e.to_string()))?;
-                        f.shutdown().await.map_err(|e| russh_sftp::client::error::Error::IO(e.to_string()))?;
-                        Ok::<_, russh_sftp::client::error::Error>(())
-                    }
-                    .await;
-                    match r {
-                        Ok(_) => {
-                            out.send(Event::Info(format!("Saved {}", file_name(&p))));
-                            list(&sftp, &parent(&p), &out).await;
-                        }
-                        Err(e) => out.send(Event::Error(format!("Cannot save {}: {}", file_name(&p), e))),
+                    // Replace the resolved target, leaving the opened symlink intact.
+                    let result = match sftp.canonicalize(&p).await {
+                        Ok(target) => write_remote(&sftp, &target, &mut text.as_bytes(), None).await,
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let saved = result.is_ok();
+                    out.send(Event::TextSaved { path: p.clone(), result: result.map(|_| text) });
+                    if saved {
+                        list(&sftp, &parent(&p), &out).await;
+                    } else if sess.handle.is_closed() {
+                        break;
                     }
                 }
                 Cmd::Cancel(job) => {
@@ -450,6 +449,41 @@ async fn publish_upload(sftp: &SftpSession, tmp: &str, dest: &str, replacing: bo
     sftp.remove_file(&backup).await.map_err(|e| format!("Uploaded {}, but cannot remove backup {}: {}", dest, backup, e))
 }
 
+async fn write_remote(sftp: &SftpSession, remote: &str, r: &mut (impl AsyncReadExt + Unpin), mut progress: Option<(&mut Progress<'_>, &mut [u8])>) -> Result<(), String> {
+    let name = file_name(remote);
+    let mut attrs = FileAttributes::empty();
+    match sftp.symlink_metadata(remote).await {
+        Ok(m) if m.file_type().is_file() => attrs.permissions = m.permissions.map(|p| p & 0o777),
+        Ok(_) => return Err(format!("Cannot replace {}: not a regular file", name)),
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
+        Err(e) => return Err(format!("{}: {}", name, e)),
+    }
+    let tmp = join(&parent(remote), &format!(".octerm-{:032x}.part", rand::random::<u128>()));
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let mut f = sftp.open_with_flags_and_attributes(&tmp, flags, attrs.clone()).await.map_err(|e| format!("{}: {}", name, e))?;
+    let copied = match &mut progress {
+        Some((pr, buf)) => pr.copy(r, &mut f, buf, &name).await,
+        None => tokio::io::copy(r, &mut f).await.map(|_| ()).map_err(|e| e.to_string()),
+    };
+    let closed = f.shutdown().await;
+    let result = async {
+        copied?;
+        closed.map_err(|e| format!("{}: {}", name, e))?;
+        if attrs.permissions.is_some() {
+            sftp.set_metadata(&tmp, attrs.clone()).await.map_err(|e| format!("{}: {}", name, e))?;
+        }
+        if let Some((pr, _)) = progress {
+            pr.add(0, &name)?;
+        }
+        publish_upload(sftp, &tmp, remote, attrs.permissions.is_some()).await
+    }.await;
+    if let Err(e) = result {
+        let _ = sftp.remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
 async fn upload(sftp: &SftpSession, job: u64, items: &[PathBuf], remote_dir: &str, cancel: &AtomicBool, out: &Out) -> Result<String, String> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -465,33 +499,8 @@ async fn upload(sftp: &SftpSession, job: u64, items: &[PathBuf], remote_dir: &st
     let mut pr = Progress { job, done: 0, total, last: Instant::now(), out, cancel };
     let mut buf = vec![0u8; 64 * 1024];
     for (local, remote, _) in &files {
-        let name = file_name(remote);
         let mut r = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {}", local.display(), e))?;
-        let mut attrs = FileAttributes::empty();
-        match sftp.symlink_metadata(remote).await {
-            Ok(m) if m.file_type().is_file() => attrs.permissions = m.permissions.map(|p| p & 0o777),
-            Ok(_) => return Err(format!("Cannot replace {}: not a regular file", name)),
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
-            Err(e) => return Err(format!("{}: {}", name, e)),
-        }
-        let tmp = join(&parent(remote), &format!(".octerm-{:032x}.part", rand::random::<u128>()));
-        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-        let mut f = sftp.open_with_flags_and_attributes(&tmp, flags, attrs.clone()).await.map_err(|e| format!("{}: {}", name, e))?;
-        let copied = pr.copy(&mut r, &mut f, &mut buf, &name).await;
-        let closed = f.shutdown().await;
-        let result = async {
-            copied?;
-            closed.map_err(|e| format!("{}: {}", name, e))?;
-            if attrs.permissions.is_some() {
-                sftp.set_metadata(&tmp, attrs.clone()).await.map_err(|e| format!("{}: {}", name, e))?;
-            }
-            pr.add(0, &name)?;
-            publish_upload(sftp, &tmp, remote, attrs.permissions.is_some()).await
-        }.await;
-        if let Err(e) = result {
-            let _ = sftp.remove_file(&tmp).await;
-            return Err(e);
-        }
+        write_remote(sftp, remote, &mut r, Some((&mut pr, &mut buf))).await?;
     }
     out.send(Event::Job { job, done: total, total, current: String::new() });
     Ok(format!("Uploaded {} file{} ({}) to {}", files.len(), if files.len() == 1 { "" } else { "s" }, crate::widgets::fmt_bytes(total), remote_dir))

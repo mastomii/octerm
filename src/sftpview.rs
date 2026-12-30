@@ -78,6 +78,35 @@ pub struct Editor {
     hl: Option<(u64, egui::text::LayoutJob)>,
     /// Asking whether to throw away unsaved changes.
     asking: bool,
+    saving: bool,
+}
+
+impl Editor {
+    fn begin_save(&mut self) -> Option<Cmd> {
+        if self.saving || self.text == self.original {
+            return None;
+        }
+        self.saving = true;
+        self.asking = false;
+        Some(Cmd::WriteText(self.path.clone(), self.text.clone()))
+    }
+
+    fn finish_save(&mut self, result: Result<String, String>) -> (String, ToastKind) {
+        self.saving = false;
+        let name = sftp::file_name(&self.path);
+        match result {
+            Ok(saved) => {
+                self.original = saved;
+                (format!("Saved {}", name), ToastKind::Success)
+            }
+            Err(e) => (format!("Cannot save {}: {}", name, e), ToastKind::Error),
+        }
+    }
+
+    pub fn guard_close(&mut self) -> bool {
+        self.asking = !self.saving && self.text != self.original;
+        self.saving || self.asking
+    }
 }
 
 /// A remote file opened in a local app. Saved changes are uploaded back.
@@ -212,7 +241,7 @@ impl SftpTab {
     /// Screenshot mode: the built-in editor on a file.
     pub fn demo_editor(&mut self, path: &str, text: &str) {
         let lang = crate::syntax::detect(&sftp::file_name(path), text);
-        self.editor = Some(Editor { path: path.into(), original: text.into(), text: text.into(), lang, hl: None, asking: false });
+        self.editor = Some(Editor { path: path.into(), original: text.into(), text: text.into(), lang, hl: None, asking: false, saving: false });
     }
 
     /// Screenshot mode: the editor with an unsaved change, asking before it closes.
@@ -285,8 +314,16 @@ impl SftpTab {
         let mut dirty = false;
         let Some(wk) = &self.worker else { return false };
         let mut evs = Vec::new();
-        while let Ok(e) = wk.rx.try_recv() {
-            evs.push(e);
+        loop {
+            match wk.rx.try_recv() {
+                Ok(e) => evs.push(e),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    evs.push(Event::Closed);
+                    break;
+                }
+            }
         }
         for e in evs {
             match e {
@@ -404,19 +441,32 @@ impl SftpTab {
                     }
                 }
                 Event::Text { path, text } => {
+                    if self.editor.is_some() {
+                        continue;
+                    }
                     let lang = crate::syntax::detect(&sftp::file_name(&path), &text);
-                    self.editor = Some(Editor { path, original: text.clone(), text, lang, hl: None, asking: false });
+                    self.editor = Some(Editor { path, original: text.clone(), text, lang, hl: None, asking: false, saving: false });
+                }
+                Event::TextSaved { path, result } => {
+                    if let Some(ed) = self.editor.as_mut().filter(|ed| ed.path == path && ed.saving) {
+                        notes.push(ed.finish_save(result));
+                    }
                 }
                 Event::Failed(e) => {
                     self.conn = SConn::Failed(e);
                     dirty |= self.finish_access(db);
                 }
                 Event::Closed => {
-                    if self.conn == SConn::Ready {
+                    if matches!(self.conn, SConn::Ready | SConn::Connecting(_)) {
                         self.conn = SConn::Closed;
                     }
                     dirty |= self.finish_access(db);
                 }
+            }
+        }
+        if self.conn != SConn::Ready {
+            if let Some(ed) = self.editor.as_mut().filter(|ed| ed.saving) {
+                notes.push(ed.finish_save(Err("Connection interrupted.".into())));
             }
         }
         dirty
@@ -1406,7 +1456,12 @@ impl App {
                     });
                 });
                 ui.add_space(12.0);
-                if ed.asking && changed {
+                if ed.text == ed.original {
+                    ed.asking = false;
+                }
+                if ed.saving {
+                    ui.label("Saving…");
+                } else if ed.asking {
                     ui.horizontal(|ui| {
                         icons::show(ui, Icon::Alert, 15.0, pal.amber);
                         ui.label(egui::RichText::new("Discard your changes? They are not saved on the server.").size(13.0).color(pal.text));
@@ -1421,26 +1476,30 @@ impl App {
                     });
                 } else {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if w::primary(ui, &pal, Some(Icon::Check), "Save to server").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
-                            save = true;
+                        if ready {
+                            save = w::primary(ui, &pal, Some(Icon::Check), "Save to server").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                        } else if matches!(s.conn, SConn::Connecting(_)) {
+                            ui.label("Connecting…");
+                        } else {
+                            reconnect = w::primary(ui, &pal, Some(Icon::Refresh), "Reconnect").clicked();
                         }
-                        if w::ghost(ui, &pal, None, if changed { "Discard" } else { "Close" }).clicked() {
+                        if w::ghost(ui, &pal, None, if ed.text != ed.original { "Discard" } else { "Close" }).clicked() {
                             close_editor = true;
                         }
-                        ui.label(egui::RichText::new("Ctrl+S saves").size(11.5).color(pal.faint));
+                        if ready {
+                            ui.label(egui::RichText::new("Ctrl+S saves").size(11.5).color(pal.faint));
+                        }
                     });
                 }
             });
             // Closing with unsaved changes asks first.
-            if close_editor && changed && !discard {
-                ed.asking = true;
+            if close_editor && !discard && ed.guard_close() {
                 close_editor = false;
             }
-            if save && changed {
-                let (p, t) = (ed.path.clone(), ed.text.clone());
-                ed.original = ed.text.clone();
-                ed.asking = false;
-                s.send(Cmd::WriteText(p, t));
+            if save && !ed.asking && s.worker.is_some() {
+                if let Some(cmd) = ed.begin_save() {
+                    s.send(cmd);
+                }
             }
         }
         if close_editor || discard {
@@ -1450,7 +1509,29 @@ impl App {
             self.acts.push(crate::app::Act::Reconnect(tab_id));
         }
         if close {
-            self.acts.push(crate::app::Act::ForceClose(tab_id));
+            self.request_close(tab_id);
         }
     }
+}
+
+#[test]
+fn editor_saves_only_confirmed_text_and_retries_failures() {
+    let mut ed = Editor {
+        path: "/notes".into(), original: "old".into(), text: "draft".into(),
+        lang: crate::syntax::Lang::Plain, hl: None, asking: false, saving: false,
+    };
+    assert!(ed.begin_save().is_some());
+    assert!(ed.begin_save().is_none());
+    assert!(ed.guard_close() && !ed.asking);
+    ed.finish_save(Err("Connection interrupted".into()));
+    assert_eq!((&*ed.original, &*ed.text), ("old", "draft"));
+    assert!(ed.guard_close() && ed.asking);
+    let Some(Cmd::WriteText(_, snapshot)) = ed.begin_save() else { panic!("retry failed") };
+    ed.text.push('!');
+    ed.finish_save(Ok(snapshot));
+    assert_eq!((&*ed.original, &*ed.text), ("draft", "draft!"));
+    assert!(ed.guard_close());
+    let Some(Cmd::WriteText(_, snapshot)) = ed.begin_save() else { panic!("save failed") };
+    ed.finish_save(Ok(snapshot));
+    assert!(!ed.guard_close());
 }
