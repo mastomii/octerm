@@ -74,7 +74,7 @@ impl Palette {
             border_hi: rgb(0x2B3441),
             text: rgb(0xE6EDF3),
             dim: rgb(0x9AA6B4),
-            faint: rgb(0x5E6A79),
+            faint: rgb(0x8492A1),
             accent: rgb(0x3DDC97),
             accent_soft: rgb(0x0F2A20),
             on_accent: rgb(0x05140D),
@@ -88,7 +88,7 @@ impl Palette {
     }
 
     /// Light: warm paper surfaces (#F4F5F2 page, white cards, #DADDD6 hairlines), ink text
-    /// #14171C and a deep green #0F8A5F, the colours of the logo on a light background.
+    /// #14171C and a deep green #0E8059 for primary actions.
     pub fn light() -> Self {
         Palette {
             window: rgb(0xECEEE9),
@@ -101,8 +101,8 @@ impl Palette {
             border_hi: rgb(0xCDD1C8),
             text: rgb(0x14171C),
             dim: rgb(0x555B66),
-            faint: rgb(0x8A909A),
-            accent: rgb(0x0F8A5F),
+            faint: rgb(0x5D6370),
+            accent: rgb(0x0E8059),
             accent_soft: rgb(0xDDF1E7),
             on_accent: rgb(0xFFFFFF),
             selection: rgb(0xC9EAD9),

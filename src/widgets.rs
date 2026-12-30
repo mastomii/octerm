@@ -187,7 +187,7 @@ pub fn button_sized(ui: &mut Ui, pal: &Palette, kind: Kind, icon: Option<Icon>, 
     let hot = if enabled { motion::hover(ui, &resp) } else { 0.0 };
     let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
     let (fill, hot_fill, stroke, fg) = match kind {
-        Kind::Primary => (pal.accent, motion::mix(pal.accent, Color32::WHITE, if pal.dark { 0.14 } else { 0.1 }), Stroke::NONE, pal.on_accent),
+        Kind::Primary => (pal.accent, motion::mix(pal.accent, if pal.dark { Color32::WHITE } else { Color32::BLACK }, if pal.dark { 0.14 } else { 0.1 }), Stroke::NONE, pal.on_accent),
         Kind::Secondary => (pal.control, pal.hover, Stroke::new(1.0, pal.border), pal.text),
         Kind::Ghost => (Color32::TRANSPARENT, pal.hover, Stroke::NONE, motion::mix(pal.dim, pal.text, hot)),
         Kind::Danger => (pal.red.gamma_multiply(0.12), pal.red.gamma_multiply(0.22), Stroke::new(1.0, pal.red.gamma_multiply(0.35)), pal.red),
