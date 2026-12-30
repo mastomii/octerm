@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use egui::{pos2, vec2, Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui};
 
-use crate::app::{Act, App, Job};
+use crate::app::{Act, App, Job, Page};
 use crate::conn::Target;
 use crate::dialogs::{Confirm, ConfirmAction};
 use crate::icons::{self, Icon};
@@ -87,7 +87,7 @@ fn header(ui: &mut Ui, pal: &Palette, title: &str, count: usize, sub: &str, butt
         w::page_title(ui, pal, title, Some(count), "");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
     });
-    if !sub.is_empty() {
+    if count > 0 && !sub.is_empty() {
         ui.label(egui::RichText::new(sub).size(13.0).color(pal.dim));
     }
     ui.add_space(14.0);
@@ -101,7 +101,7 @@ impl App {
         let mut gen = false;
         let mut imp = false;
         header(ui, &pal, "Keys", self.db.keys.len(), "SSH keys for signing in without passwords. Private keys are sealed on this device.", |ui| {
-            gen = w::primary(ui, &pal, Some(Icon::Plus), "Generate key").clicked();
+            gen = !self.db.keys.is_empty() && w::primary(ui, &pal, Some(Icon::Plus), "Generate key").clicked();
             imp = w::secondary(ui, &pal, Some(Icon::Import), "Import key").clicked();
         });
         if gen {
@@ -112,7 +112,8 @@ impl App {
         }
         if self.db.keys.is_empty() {
             ui.add_space(40.0);
-            if w::empty_state(ui, &pal, Icon::Key, "No keys yet", "Generate an ED25519 key in one click, or import the id_ed25519 / id_rsa / .ppk file you already use.", Some(("Generate a key", Icon::Plus))) {
+            self.v.key_search.clear();
+            if w::empty_state(ui, &pal, Icon::Key, "No keys yet", "", Some(("Generate key", Icon::Plus))) {
                 self.v.key_dialog = Some(KeyDialog::new(KeyMode::Generate));
             }
             return;
@@ -442,14 +443,18 @@ impl App {
         let pal = self.pal.clone();
         let mut new = false;
         header(ui, &pal, "Tunnels", self.db.port_forwards.len(), "Tunnel ports through your servers: reach a remote database locally, expose a local service, or browse through a SOCKS proxy.", |ui| {
-            new = w::primary(ui, &pal, Some(Icon::Plus), "New rule").clicked();
+            new = !self.db.port_forwards.is_empty() && w::primary(ui, &pal, Some(Icon::Plus), "New rule").clicked();
         });
         if new {
             self.new_forward();
         }
         if self.db.port_forwards.is_empty() {
             ui.add_space(40.0);
-            if w::empty_state(ui, &pal, Icon::Forward, "No forwarding rules", "A local rule makes localhost:5432 reach the database behind your server. Rules can start with Octerm.", Some(("Create a rule", Icon::Plus))) {
+            if self.db.hosts.is_empty() {
+                if w::empty_state(ui, &pal, Icon::Forward, "Tunnels need a saved server", "", Some(("New server", Icon::Plus))) {
+                    self.new_host();
+                }
+            } else if w::empty_state(ui, &pal, Icon::Forward, "No forwarding rules", "", Some(("New rule", Icon::Plus))) {
                 self.new_forward();
             }
             return;
@@ -662,7 +667,7 @@ impl App {
         let pal = self.pal.clone();
         let mut new = false;
         header(ui, &pal, "Commands", self.db.snippets.len(), "Commands you run often. Use {{name}} for values to fill in when the command runs.", |ui| {
-            new = w::primary(ui, &pal, Some(Icon::Plus), "New command").clicked();
+            new = !self.db.snippets.is_empty() && w::primary(ui, &pal, Some(Icon::Plus), "New command").clicked();
         });
         let blank = || Snippet { id: new_id("snip"), label: String::new(), script: String::new(), description: String::new(), created: now_ms(), updated: now_ms() };
         if new {
@@ -670,7 +675,8 @@ impl App {
         }
         if self.db.snippets.is_empty() {
             ui.add_space(40.0);
-            if w::empty_state(ui, &pal, Icon::Code, "No commands yet", "Save a command like \"sudo systemctl restart {{service}}\" and run it in any session from the terminal's side panel.", Some(("Create a command", Icon::Plus))) {
+            self.v.snippet_search.clear();
+            if w::empty_state(ui, &pal, Icon::Code, "No commands yet", "", Some(("New command", Icon::Plus))) {
                 self.v.snippet_editor = Some(SnippetEditor { s: blank(), is_new: true });
             }
             return;
@@ -815,7 +821,10 @@ impl App {
         header(ui, &pal, "Fingerprints", self.db.known_hosts.len(), "Server keys you have trusted. Octerm warns you when a server presents a different key.", |_| {});
         if self.db.known_hosts.is_empty() {
             ui.add_space(40.0);
-            w::empty_state(ui, &pal, Icon::Shield, "No trusted servers yet", "The first time you connect to a server you are shown its fingerprint; trusted keys are listed here.", None);
+            self.v.known_search.clear();
+            if w::empty_state(ui, &pal, Icon::Shield, "No trusted fingerprints yet", "", Some(("Servers", Icon::Server))) {
+                self.acts.push(Act::Page(Page::Hosts));
+            }
             return;
         }
         w::search_field(ui, &pal, &mut self.v.known_search, "Search", 320.0, "known-search");
@@ -883,17 +892,31 @@ impl App {
                 clear = w::ghost(ui, &pal, Some(Icon::Trash), "Clear history").clicked();
             }
         });
+        if n == 0 {
+            ui.add_space(40.0);
+            let (icon, enabled, title, off) = if tab == 1 {
+                self.v.access_search.clear();
+                (Icon::Shield, self.db.settings.access_log, "No server access recorded", "Access logging is off")
+            } else {
+                self.v.history_search.clear();
+                (Icon::History, self.db.settings.session_logs, "No recorded sessions", "Session recording is off")
+            };
+            if enabled {
+                if w::empty_state(ui, &pal, icon, title, "", Some(("Servers", Icon::Server))) {
+                    self.acts.push(Act::Page(Page::Hosts));
+                }
+            } else if w::empty_state(ui, &pal, icon, off, "", Some(("SSH settings", Icon::Settings))) {
+                self.v.settings_section = 2;
+                self.acts.push(Act::Page(Page::Settings));
+            }
+            return;
+        }
         if tab == 1 {
             self.access_list(ui);
             return;
         }
         if clear {
             self.v.confirm = Some(Confirm::new("Clear the history?", "Every finished session and its transcript will be deleted from this computer.", "Clear history", ConfirmAction::ClearLogs));
-        }
-        if self.db.logs.is_empty() {
-            ui.add_space(40.0);
-            w::empty_state(ui, &pal, Icon::History, "No sessions yet", "Sessions you open appear here with their duration and a full transcript.", None);
-            return;
         }
         w::search_field(ui, &pal, &mut self.v.history_search, "Search by server", 320.0, "hist-search");
         ui.add_space(12.0);
@@ -964,11 +987,6 @@ impl App {
     /// The access log: every device's openings of every server, newest first.
     fn access_list(&mut self, ui: &mut Ui) {
         let pal = self.pal.clone();
-        if self.db.access.is_empty() {
-            ui.add_space(40.0);
-            w::empty_state(ui, &pal, Icon::Shield, "No access yet", "Each time a server is opened (terminal, SFTP, Files or a tunnel) it is listed here with the device and address it came from.", None);
-            return;
-        }
         w::search_field(ui, &pal, &mut self.v.access_search, "Search by server, device or address", 320.0, "acc-search");
         ui.add_space(12.0);
         let q = self.v.access_search.to_lowercase();

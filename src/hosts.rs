@@ -104,11 +104,16 @@ impl App {
 
     pub fn hosts_page(&mut self, ui: &mut Ui) {
         let pal = self.pal.clone();
+        let empty = self.db.hosts.is_empty() && self.db.groups.is_empty();
+        if empty {
+            self.v.group = None;
+            self.v.host_search.clear();
+        }
         // Header.
         ui.horizontal(|ui| {
             w::page_title(ui, &pal, "Servers", Some(self.db.hosts.len()), "");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::primary(ui, &pal, Some(Icon::Plus), "New server").clicked() {
+                if !empty && w::primary(ui, &pal, Some(Icon::Plus), "New server").clicked() {
                     self.new_host();
                 }
                 if w::secondary(ui, &pal, Some(Icon::FolderPlus), "New group").clicked() {
@@ -125,6 +130,14 @@ impl App {
             });
         });
         ui.add_space(14.0);
+
+        if empty {
+            ui.add_space(40.0);
+            if w::empty_state(ui, &pal, Icon::Server, "No saved servers", "", Some(("New server", Icon::Plus))) {
+                self.new_host();
+            }
+            return;
+        }
 
         // Toolbar: search, sort, view.
         ui.horizontal(|ui| {
@@ -194,20 +207,6 @@ impl App {
             })
             .cloned()
             .collect();
-
-        if self.db.hosts.is_empty() && self.db.groups.is_empty() {
-            ui.add_space(40.0);
-            if w::empty_state(ui, &pal, Icon::Server, "Nothing saved yet", "Add a server to connect with one click. Passwords and keys are sealed before they touch the disk.", Some(("Add your first server", Icon::Plus))) {
-                self.new_host();
-            }
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| {
-                if w::link(ui, &pal, "or import servers from ~/.ssh/config").clicked() {
-                    self.open_ssh_import();
-                }
-            });
-            return;
-        }
 
         let list = self.db.settings.hosts_view == "list";
         egui::ScrollArea::vertical().id_salt("hosts-scroll").auto_shrink([false, false]).show(ui, |ui| {
