@@ -41,6 +41,25 @@ pub struct Pane {
 }
 
 impl Pane {
+    fn listing_failed(&mut self, path: String, msg: String, background: bool, notes: &mut Vec<(String, ToastKind)>) {
+        if background {
+            if path == self.path {
+                notes.push((format!("Cannot refresh {}: {}", path, msg), ToastKind::Error));
+            }
+            return;
+        }
+        self.loading = false;
+        if !self.path.is_empty() && self.path != path {
+            notes.push((format!("Cannot open {}: {}", path, msg), ToastKind::Error));
+            return;
+        }
+        self.error = format!("Cannot open {}: {}", path, msg);
+        self.path = path;
+        self.entries.clear();
+        self.sel.clear();
+        self.anchor = None;
+    }
+
     fn visible_rows(&mut self, filter_changed: bool) -> Vec<usize> {
         if filter_changed {
             self.anchor = None;
@@ -298,7 +317,7 @@ impl SftpTab {
     pub fn reconnect(&mut self, asker: Asker, ctx: &egui::Context) {
         self.worker = None;
         self.conn = SConn::Connecting("Connecting…".into());
-        self.worker = Some(sftp::spawn(self.target.clone(), asker, ctx.clone()));
+        self.worker = Some(sftp::spawn_at(self.target.clone(), asker, ctx.clone(), self.remote.path.clone()));
     }
 
     pub fn state(&self) -> TabState {
@@ -380,17 +399,19 @@ impl SftpTab {
                         }
                     }
                 }
-                Event::Ready { home } => {
+                Event::Ready { path } => {
                     self.conn = SConn::Ready;
                     self.finish_access(db);
                     self.access = crate::access::begin(db, &self.target, if self.files { "files" } else { "sftp" }, &self.link);
                     dirty = true;
-                    let p = if self.remote.path.is_empty() { home } else { self.remote.path.clone() };
-                    self.list_remote(&p);
+                    // The worker already requests this listing on connect.
+                    self.remote.path = path;
+                    self.remote.loading = true;
                 }
+                Event::ListingFailed { path, msg, background } => self.remote.listing_failed(path, msg, background, notes),
                 Event::Listing { path, entries, background } => {
                     // A refresh after a background upload only matters if that folder is open.
-                    if background && path != self.remote.path {
+                    if background && (path != self.remote.path || self.remote.loading || !self.remote.error.is_empty()) {
                         continue;
                     }
                     if path != self.remote.path {
@@ -412,10 +433,7 @@ impl SftpTab {
                     }
                     notes.push((format!("Cannot create {}: {}", path, msg), ToastKind::Error));
                 }
-                Event::Error(e) => {
-                    self.remote.loading = false;
-                    notes.push((e, ToastKind::Error));
-                }
+                Event::Error(e) => notes.push((e, ToastKind::Error)),
                 Event::Job { job, done, total, current } => {
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job) {
                         j.done = done;
@@ -448,20 +466,13 @@ impl SftpTab {
                     if let Some(ed) = self.edits.iter_mut().find(|x| x.uploading == Some(job)) {
                         ed.uploading = None;
                         let name = sftp::file_name(&ed.remote);
-                        let dir = sftp::parent(&ed.remote);
                         notes.push((if ok { format!("Saved {} to the server", name) } else { msg }, if ok { ToastKind::Success } else { ToastKind::Error }));
                         self.jobs.retain(|j| j.id != job);
-                        if ok && dir == self.remote.path {
-                            let p = self.remote.path.clone();
-                            self.list_remote(&p);
-                        }
                         continue;
                     }
                     notes.push((msg, if ok { ToastKind::Success } else { ToastKind::Error }));
-                    if upload {
-                        let p = self.remote.path.clone();
-                        self.list_remote(&p);
-                    } else if !self.files {
+                    // Uploads already trigger a background listing in the worker.
+                    if !upload && !self.files {
                         self.refresh_local();
                     }
                 }
@@ -922,11 +933,14 @@ fn pane_ui(ui: &mut Ui, pal: &Palette, p: &mut Pane, remote: bool, ready: bool, 
     if !ready {
         return out;
     }
-    if !p.error.is_empty() {
+    if !p.error.is_empty() && !p.loading {
         bui.add_space(20.0);
         bui.vertical_centered(|ui| {
             icons::show(ui, Icon::Alert, 22.0, pal.red);
-            ui.label(egui::RichText::new(&p.error).size(12.5).color(pal.dim));
+            ui.add(egui::Label::new(egui::RichText::new(&p.error).size(12.5).color(pal.dim)).wrap());
+            if remote && w::button_sized(ui, pal, w::Kind::Secondary, Some(Icon::Refresh), "Retry", 28.0).clicked() {
+                out.push(PAct::Refresh);
+            }
         });
         return out;
     }
@@ -1607,6 +1621,27 @@ impl App {
             self.request_close(tab_id);
         }
     }
+}
+
+#[test]
+fn remote_listing_failure_preserves_only_valid_views() {
+    let mut p = Pane::default();
+    let mut notes = Vec::new();
+    p.listing_failed("/home".into(), "denied".into(), false, &mut notes);
+    assert_eq!(p.path, "/home");
+    assert!(p.error.contains("denied") && notes.is_empty());
+    p.error.clear();
+    p.sel.insert("/home/file".into());
+    p.anchor = Some(0);
+    p.loading = true;
+    p.listing_failed("/home".into(), "busy".into(), true, &mut notes);
+    assert!(p.loading && p.error.is_empty() && !p.sel.is_empty());
+    p.listing_failed("/private".into(), "denied".into(), false, &mut notes);
+    assert_eq!(p.path, "/home");
+    assert!(!p.loading && p.error.is_empty() && !p.sel.is_empty());
+    assert_eq!(notes.len(), 2);
+    p.listing_failed("/home".into(), "unavailable".into(), false, &mut notes);
+    assert!(p.error.contains("unavailable") && p.sel.is_empty() && p.anchor.is_none());
 }
 
 #[test]

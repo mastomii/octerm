@@ -45,9 +45,10 @@ pub enum Cmd {
 pub enum Event {
     Status(String),
     Authenticated { password: Option<(String, bool)>, passphrase: Option<(String, String, bool)>, link: conn::Link },
-    Ready { home: String },
+    Ready { path: String },
     /// `background`: sent after an upload, not because the folder was opened.
     Listing { path: String, entries: Vec<Entry>, background: bool },
+    ListingFailed { path: String, msg: String, background: bool },
     Info(String),
     Error(String),
     TouchFailed { path: String, msg: String },
@@ -90,6 +91,10 @@ impl Out {
 }
 
 pub fn spawn(t: Target, asker: Asker, ctx: egui::Context) -> Worker {
+    spawn_at(t, asker, ctx, String::new())
+}
+
+pub fn spawn_at(t: Target, asker: Asker, ctx: egui::Context, path: String) -> Worker {
     let (tx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     let (etx, erx) = std::sync::mpsc::channel::<Event>();
     let out = Out { tx: etx, ctx };
@@ -113,9 +118,9 @@ pub fn spawn(t: Target, asker: Asker, ctx: egui::Context) -> Worker {
             Ok(s) => Arc::new(s),
             Err(e) => return out.send(Event::Failed(format!("SFTP could not start: {}", e))),
         };
-        let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
-        out.send(Event::Ready { home: home.clone() });
-        list(&sftp, &home, &out).await;
+        let path = if path.is_empty() { sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into()) } else { path };
+        out.send(Event::Ready { path: path.clone() });
+        list(&sftp, &path, &out).await;
         let mut cancels: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
         while let Some(cmd) = crx.recv().await {
             match cmd {
@@ -300,10 +305,10 @@ async fn list(sftp: &SftpSession, path: &str, out: &Out) {
 }
 
 async fn list_as(sftp: &SftpSession, path: &str, out: &Out, background: bool) {
-    let path = sftp.canonicalize(path.to_string()).await.unwrap_or_else(|_| path.to_string());
-    match read_dir(sftp, &path).await {
-        Ok(entries) => out.send(Event::Listing { path, entries, background }),
-        Err(e) => out.send(Event::Error(format!("Cannot open {}: {}", path, e))),
+    let canonical = sftp.canonicalize(path).await.unwrap_or_else(|_| path.to_string());
+    match read_dir(sftp, &canonical).await {
+        Ok(entries) => out.send(Event::Listing { path: canonical, entries, background }),
+        Err(msg) => out.send(Event::ListingFailed { path: path.to_string(), msg, background }),
     }
 }
 
