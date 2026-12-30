@@ -177,7 +177,8 @@ pub struct App {
     pub ctx: egui::Context,
     pub db: Db,
     pub dirty: bool,
-    pub dirty_at: f64,
+    save_at: f64,
+    save_failed: bool,
     pub pal: Palette,
     pub dark: bool,
     pub fade: Option<(Palette, Palette, f64)>,
@@ -242,7 +243,8 @@ impl App {
             ctx: ctx.clone(),
             db,
             dirty: false,
-            dirty_at: 0.0,
+            save_at: 0.0,
+            save_failed: false,
             pal,
             dark,
             fade: None,
@@ -313,22 +315,35 @@ impl App {
 
     pub fn mark_dirty(&mut self) {
         if !self.dirty {
-            self.dirty_at = self.ctx.input(|i| i.time);
+            self.save_at = self.ctx.input(|i| i.time) + 0.8;
         }
         self.dirty = true;
     }
 
     pub fn save_now(&mut self) {
+        if self.save_local() {
+            self.sync_after_save(self.ctx.input(|i| i.time));
+        }
+    }
+
+    pub(crate) fn save_local(&mut self) -> bool {
         if self.demo || self.lock.booting {
             self.dirty = false;
-            return;
+            return false;
         }
         if let Err(e) = store::save(&self.db) {
-            self.toast(format!("Could not save: {}", e), ToastKind::Error);
+            if !self.save_failed {
+                self.toast(format!("Could not save: {}. Retrying in 30 seconds.", e), ToastKind::Error);
+            }
+            self.save_failed = true;
+            self.dirty = true;
+            self.save_at = self.ctx.input(|i| i.time) + 30.0;
+            self.ctx.request_repaint_after(std::time::Duration::from_secs(30));
+            return false;
         }
+        self.save_failed = false;
         self.dirty = false;
-        let now = self.ctx.input(|i| i.time);
-        self.sync_after_save(now);
+        true
     }
 
     pub fn tab_index(&self, id: u64) -> Option<usize> {
@@ -536,11 +551,11 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        if self.dirty && now - self.dirty_at > 0.8 {
+        if self.dirty && now >= self.save_at {
             self.save_now();
         }
         if self.dirty {
-            ctx.request_repaint_after(std::time::Duration::from_millis(900));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((self.save_at - now).max(0.0)));
         }
         self.sync_tick(ctx, now);
         self.screenshot(ctx);
