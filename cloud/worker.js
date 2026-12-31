@@ -20,6 +20,11 @@
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
   "INSERT OR IGNORE INTO meta (k, v) VALUES ('rev', 0)",
+  "CREATE TABLE IF NOT EXISTS vault (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL, job TEXT NOT NULL, digest TEXT NOT NULL)",
+  "INSERT OR IGNORE INTO vault VALUES (1,1,'','')",
+  "CREATE TABLE IF NOT EXISTS recipients (device TEXT PRIMARY KEY, pub TEXT NOT NULL, proof TEXT NOT NULL, envelope TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS staged (rev INTEGER PRIMARY KEY, blob TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS vault_guard (ok INTEGER CONSTRAINT current_vault CHECK(ok=1))",
   "CREATE TABLE IF NOT EXISTS items (kind TEXT NOT NULL, id TEXT NOT NULL, rev INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, blob TEXT NOT NULL, device TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY (kind, id))",
   "CREATE INDEX IF NOT EXISTS items_rev ON items (rev)",
   "CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, seen INTEGER NOT NULL)",
@@ -35,7 +40,7 @@ const MAX_BLOB = 256 * 1024;
 // Raised when the app needs a newer worker: the app then offers to update it (version 2 added
 // the main device, version 3 token rotation and rate limits, version 4 pairing only from the
 // main device).
-const VERSION = 5;
+const VERSION = 6;
 
 // Requests per address per minute. Pairing polls every 1.5 s, so 40 a minute is normal there.
 const LIMITS = {
@@ -152,14 +157,14 @@ async function device(req, db) {
   return row;
 }
 
-async function newDevice(db, name) {
+async function newDevice(db, name, state, authorize, args, main = false) {
   const id = "dev-" + randomToken(9);
   const token = randomToken(32);
   const now = Date.now();
-  await db
-    .prepare("INSERT INTO devices (id, name, token_hash, created, seen) VALUES (?, ?, ?, ?, ?)")
-    .bind(id, String(name || "Device").slice(0, 80), await sha256(token), now, now)
-    .run();
+  await guarded(db, db.prepare(`INSERT INTO vault_guard SELECT EXISTS(SELECT 1 FROM vault WHERE epoch=? AND job=? AND (${authorize}))`).bind(state.epoch,state.job,...args), [
+    db.prepare('INSERT INTO devices (id,name,token_hash,created,seen) VALUES (?,?,?,?,?)').bind(id, String(name || 'Device').slice(0,80), await sha256(token), now, now),
+    ...(main ? [db.prepare('INSERT OR REPLACE INTO master VALUES(1,?)').bind(id)] : []),
+  ]);
   return { id, token };
 }
 
@@ -177,7 +182,18 @@ async function pull(url, db, who) {
   return json({ items, rev, more, ip: who === "local" ? "" : who });
 }
 
-async function push(req, db, dev) {
+// A failed CHECK rolls back the entire D1 batch, including writes already in flight at revoke.
+function guard(db, dev, state, main = false, extra = '1', args = []) {
+  const owner = main ? ' AND id=(SELECT device FROM master)' : '';
+  return db.prepare(`INSERT INTO vault_guard SELECT EXISTS(SELECT 1 FROM vault WHERE epoch=? AND job=? AND EXISTS(SELECT 1 FROM devices WHERE id=?${owner}) AND (${extra}))`)
+    .bind(state.epoch, state.job, dev.id, ...args);
+}
+
+async function guarded(db, check, statements) {
+  await db.batch([check, ...statements, db.prepare('DELETE FROM vault_guard')]);
+}
+
+async function push(req, db, dev, state) {
   const b = await body(req);
   const list = Array.isArray(b.items) ? b.items : [];
   if (list.length > PAGE) return fail(413, "too many items in one push");
@@ -198,7 +214,7 @@ async function push(req, db, dev) {
         .bind(kind, id, it.deleted ? 1 : 0, blob, dev.id, now)
     );
   }
-  if (stmts.length) await db.batch(stmts);
+  if (stmts.length) await guarded(db, guard(db, dev, state), stmts);
   const top = await db.prepare("SELECT v FROM meta WHERE k = 'rev'").first();
   return json({ ok: true, rev: top ? top.v : 0, count: list.length });
 }
@@ -253,14 +269,14 @@ async function pairStatus(url, db, dev) {
   return json({ state: "waiting" });
 }
 
-async function pairApprove(req, db, dev) {
+async function pairApprove(req, db, dev, state) {
   const b = await body(req);
   const row = await livePair(db, normCode(b.code));
   if (!row || row.owner !== dev.id || !row.joiner_pub) return fail(404, "Nothing to approve.");
   if (String(b.pub || "") !== row.joiner_pub) return fail(409, "The joining device changed.");
   const sealed = String(b.sealed || "");
   if (!sealed) return fail(400, "missing key");
-  const d = await newDevice(db, row.joiner_name);
+  const d = await newDevice(db, row.joiner_name, state, 'EXISTS(SELECT 1 FROM pairing WHERE code=? AND owner=(SELECT device FROM master) AND sealed IS NULL)', [row.code]);
   await db.prepare("UPDATE pairing SET sealed = ?, device_id = ?, token = ? WHERE code = ?").bind(sealed, d.id, d.token, row.code).run();
   return json({ ok: true, device_id: d.id });
 }
@@ -305,36 +321,32 @@ async function recoveryMatches(db, auth) {
 
 const WRONG_KEY = "That recovery key does not match this sync server.";
 
-async function recover(req, db) {
+async function recover(req, db, state) {
   const b = await body(req);
   const row = await recoveryMatches(db, b.auth);
   if (!row) return fail(403, WRONG_KEY);
-  const d = await newDevice(db, b.name);
-  if (b.master) await setMasterRow(db, d.id);
+  const d = await newDevice(db, b.name, state, '(SELECT auth_hash FROM recovery)=?', [row.auth_hash], b.master);
   return json({ device_id: d.id, token: d.token, wrapped: row.wrapped, master: (await masterId(db)) === d.id });
 }
 
 // Make a device the main device. Proven with the recovery key, from any signed-in device.
-async function setMaster(req, db, dev) {
+async function setMaster(req, db, dev, state) {
   const b = await body(req);
   if (!(await recoveryMatches(db, b.auth))) return fail(403, WRONG_KEY);
   const to = String(b.to || dev.id);
   const row = await db.prepare("SELECT id FROM devices WHERE id = ?").bind(to).first();
   if (!row) return fail(404, "That device no longer syncs.");
-  await setMasterRow(db, to);
+  await guarded(db, guard(db, dev, state, false, '(SELECT auth_hash FROM recovery)=? AND EXISTS(SELECT 1 FROM devices WHERE id=?)', [await sha256(b.auth), to]), [db.prepare('INSERT OR REPLACE INTO master VALUES(1,?)').bind(to)]);
   return json({ ok: true, master: to });
 }
 
-async function setRecovery(req, db, dev) {
+async function setRecovery(req, db, dev, state) {
   if (dev.id !== (await masterId(db))) return fail(403, "Only the main device can make a new recovery key.");
   const b = await body(req);
   const auth = String(b.auth || "");
   const wrapped = String(b.wrapped || "");
   if (!auth || !wrapped) return fail(400, "missing recovery data");
-  await db
-    .prepare("INSERT INTO recovery (id, auth_hash, wrapped) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET auth_hash = excluded.auth_hash, wrapped = excluded.wrapped")
-    .bind(await sha256(auth), wrapped)
-    .run();
+  await guarded(db, guard(db, dev, state, true), [db.prepare("INSERT OR REPLACE INTO recovery VALUES (1, ?, ?)").bind(await sha256(auth), wrapped)]);
   return json({ ok: true });
 }
 
@@ -353,7 +365,7 @@ async function rotate(db, dev) {
   return json({ token });
 }
 
-async function revoke(db, dev, id) {
+async function revoke(db, dev, id, state) {
   const master = await masterId(db);
   if (id === master) {
     if (dev.id !== master) return fail(403, "The main device cannot be removed from another device. Make another device the main device first; that takes the recovery key.");
@@ -362,9 +374,86 @@ async function revoke(db, dev, id) {
   } else if (id !== dev.id && dev.id !== master) {
     return fail(403, "Only the main device can remove other devices.");
   }
-  await db.batch([db.prepare("DELETE FROM devices WHERE id = ?").bind(id), db.prepare("DELETE FROM pending_tokens WHERE device = ?").bind(id)]);
-  if (id === master) await db.prepare("DELETE FROM master WHERE id = 1").run();
+  if (id !== dev.id) {
+    if (!await db.prepare('SELECT id FROM devices WHERE id=?').bind(id).first()) return fail(404, 'Device already removed.');
+    await begin(db, dev, state, id);
+    return fail(409, pendingMessage);
+  }
+  if (state.job && id === master) return fail(409, pendingMessage);
+  await guarded(db, guard(db, dev, state, false, 'NOT EXISTS(SELECT 1 FROM master WHERE device=?) OR (SELECT count(*) FROM devices)=1', [id]), [
+    ...removeDevice(db, id), db.prepare('DELETE FROM master WHERE device=?').bind(id),
+  ]);
   return json({ ok: true, self: id === dev.id });
+}
+
+const pendingMessage = 'Device access changed. On the updated main device, choose Rotate vault key to finish securing sync.';
+
+function removeDevice(db, id) {
+  return [db.prepare('DELETE FROM devices WHERE id=?').bind(id), db.prepare('DELETE FROM pending_tokens WHERE device=?').bind(id),
+    db.prepare('DELETE FROM recipients WHERE device=?').bind(id), db.prepare('DELETE FROM pairing WHERE owner=? OR device_id=?').bind(id, id)];
+}
+
+// A new attempt supersedes interrupted staging, never the last readable snapshot.
+async function begin(db, dev, state, target) {
+  const job = randomToken();
+  await guarded(db, guard(db, dev, state, true), [
+    ...(target ? removeDevice(db, target) : []), db.prepare('DELETE FROM pairing'), db.prepare('DELETE FROM staged'),
+    db.prepare('UPDATE vault SET job=?').bind(job),
+  ]);
+  return job;
+}
+
+async function vaultRequest(path, db, dev, state, b, epoch) {
+  const action = path.slice('/v1/vault/'.length);
+  const own = await db.prepare('SELECT * FROM recipients WHERE device=?').bind(dev.id).first();
+  if (action === 'status') {
+    return json({ epoch: state.epoch, digest: state.digest, pending: !!state.job, pub: own?.pub, envelope: own?.envelope });
+  }
+  if (action === 'unlock' || action === 'begin') {
+    const record = await recoveryMatches(db, b.auth);
+    if (!record) return fail(403, WRONG_KEY);
+    if (action === 'unlock') return json({ wrapped: record.wrapped, epoch: state.epoch, digest: state.digest });
+  }
+  if (epoch !== state.epoch) return fail(409, 'Unlock the current vault key first.');
+  if (action === 'register') {
+    if (state.job) return fail(409, pendingMessage);
+    if (typeof b.pub !== 'string' || b.pub.length !== 1580 || typeof b.proof !== 'string' || b.proof.length !== 80) return fail(400, 'Invalid device key.');
+    await guarded(db, guard(db, dev, state), [db.prepare("INSERT OR IGNORE INTO recipients VALUES (?,?,?,'')").bind(dev.id,b.pub,b.proof)]);
+    const row = await db.prepare('SELECT pub FROM recipients WHERE device=?').bind(dev.id).first();
+    return row?.pub === b.pub ? json({ok:true}) : fail(409, 'Device key changed. Pair this device again.');
+  }
+  if (dev.id !== await masterId(db)) return fail(403, 'Only the main device can rotate the vault key.');
+  if (action === 'begin') {
+    const target = String(b.target || '');
+    if (target && !await db.prepare('SELECT id FROM devices WHERE id=?').bind(target).first()) return fail(409, 'Device already removed. Choose Rotate vault key to finish.');
+    if (target === dev.id) return fail(400, 'Cannot revoke the rotating device.');
+    const job = await begin(db, dev, state, target);
+    const {results} = await db.prepare('SELECT device,pub,proof FROM recipients JOIN devices ON devices.id=recipients.device').all();
+    return json({job, recipients:results});
+  }
+  if (!state.job || b.job !== state.job) return fail(409, 'Rotation changed. Start again.');
+  if (action === 'page') {
+    const {results} = await db.prepare('SELECT kind,id,rev,blob FROM items WHERE deleted=0 AND rev>? ORDER BY rev LIMIT 24').bind(b.since).all();
+    return json({items:results});
+  }
+  if (action === 'stage') {
+    if (!Array.isArray(b.items) || b.items.length > 24 || b.items.some(i => !Number.isSafeInteger(i.rev) || typeof i.blob !== 'string' || !i.blob || i.blob.length > MAX_BLOB)) return fail(400, 'Invalid rotation page.');
+    await guarded(db, guard(db, dev, state, true), b.items.map(i => db.prepare('INSERT OR REPLACE INTO staged VALUES (?,?)').bind(i.rev,i.blob)));
+    return json({ok:true});
+  }
+  if (action !== 'commit') return fail(404, 'Unknown vault action.');
+  if (!/^[a-f0-9]{64}$/.test(b.digest) || typeof b.wrapped !== 'string' || b.wrapped.length !== 80 || !Array.isArray(b.keys) ||
+      b.keys.some(k => typeof k.envelope !== 'string' || k.envelope.length !== 1533 || typeof k.proof !== 'string' || k.proof.length !== 80)) return fail(400,'Invalid rotation data.');
+  const updates = b.keys.map(k => db.prepare('UPDATE recipients SET envelope=?,proof=? WHERE device=?').bind(k.envelope,k.proof,k.device));
+  const complete = 'NOT EXISTS(SELECT 1 FROM items i WHERE deleted=0 AND NOT EXISTS(SELECT 1 FROM staged s WHERE s.rev=i.rev)) AND (SELECT auth_hash FROM recovery)=?';
+  await guarded(db, guard(db, dev, state, true, complete, [await sha256(b.auth)]), [
+    db.prepare('UPDATE items SET blob=(SELECT blob FROM staged WHERE staged.rev=items.rev) WHERE deleted=0'),
+    db.prepare('UPDATE recovery SET wrapped=?').bind(b.wrapped),
+    db.prepare("UPDATE recipients SET envelope=''"), ...updates,
+    db.prepare("INSERT INTO vault_guard SELECT NOT EXISTS(SELECT 1 FROM recipients WHERE envelope='')"),
+    db.prepare("UPDATE vault SET epoch=epoch+1, job='', digest=?").bind(b.digest), db.prepare('DELETE FROM staged'),
+  ]);
+  return json({epoch:state.epoch+1});
 }
 
 async function route(req, env) {
@@ -377,16 +466,19 @@ async function route(req, env) {
 
   // Limits first, so a flood never reaches the database.
   if (!signedIn && !allow("public", who)) return tooMany();
-  if (req.method === "POST" && p === "/v1/recover" && !allow("recover", who)) return tooMany();
+  if (req.method === 'POST' && ['/v1/recover','/v1/vault/unlock','/v1/vault/begin'].includes(p) && !allow('recover', who)) return tooMany();
   if (signedIn && (!peek("badToken", who) || !allow("signedIn", who))) return tooMany();
 
   await ensureSchema(db);
 
   if (p === "" || p === "/v1/ping") return json({ app: "octerm-sync", version: VERSION });
+  const state = await db.prepare('SELECT * FROM vault').first();
+  const epoch = Number(req.headers.get('x-octerm-epoch') ?? 1);
+  if (state.job && p.startsWith('/v1/pair/')) return fail(409, pendingMessage);
   if (req.method === "POST" && p === "/v1/pair/hello") return pairHello(req, db);
   if (req.method === "POST" && p === "/v1/pair/join") return pairJoin(req, db);
   if (req.method === "POST" && p === "/v1/pair/result") return pairResult(req, db);
-  if (req.method === "POST" && p === "/v1/recover") return recover(req, db);
+  if (req.method === "POST" && p === "/v1/recover") return recover(req, db, state);
 
   const dev = await device(req, db);
   if (!dev) {
@@ -394,19 +486,24 @@ async function route(req, env) {
     return fail(401, "This device is not signed in to sync (it may have been removed).");
   }
 
+  if (p.startsWith('/v1/vault/') && req.method === 'POST') return vaultRequest(p, db, dev, state, await body(req), epoch);
+  if (p === '/v1/items' || p === '/v1/recovery' || p.startsWith('/v1/pair/') || p === '/v1/master') {
+    if (state.job) return fail(409, pendingMessage);
+    if (epoch !== state.epoch) return fail(409, 'Update Octerm and unlock the new vault key to continue syncing. Local data is kept.');
+  }
   if (req.method === "GET" && p === "/v1/items") return pull(url, db, who);
-  if (req.method === "POST" && p === "/v1/items") return push(req, db, dev);
+  if (req.method === "POST" && p === "/v1/items") return push(req, db, dev, state);
   if (req.method === "GET" && p === "/v1/devices") return devices(db, dev);
-  if (req.method === "DELETE" && p.startsWith("/v1/devices/")) return revoke(db, dev, decodeURIComponent(p.slice(12)));
-  if (req.method === "POST" && p === "/v1/recovery") return setRecovery(req, db, dev);
-  if (req.method === "POST" && p === "/v1/master") return setMaster(req, db, dev);
+  if (req.method === "DELETE" && p.startsWith("/v1/devices/")) return revoke(db, dev, decodeURIComponent(p.slice(12)), state);
+  if (req.method === "POST" && p === "/v1/recovery") return setRecovery(req, db, dev, state);
+  if (req.method === "POST" && p === "/v1/master") return setMaster(req, db, dev, state);
   if (req.method === "POST" && p === "/v1/token") return rotate(db, dev);
   // Adding a device hands over the vault key, so only the main device does it: a lost phone that
   // gets removed cannot have let in a device of its own that stays behind.
   if (p.startsWith("/v1/pair/") && dev.id !== (await masterId(db))) return fail(403, "Only the main device can add devices. Add it from the main device, or restore it with the recovery key.");
   if (req.method === "POST" && p === "/v1/pair/start") return pairStart(req, db, dev);
   if (req.method === "GET" && p === "/v1/pair/status") return pairStatus(url, db, dev);
-  if (req.method === "POST" && p === "/v1/pair/approve") return pairApprove(req, db, dev);
+  if (req.method === "POST" && p === "/v1/pair/approve") return pairApprove(req, db, dev, state);
   if (req.method === "POST" && p === "/v1/pair/deny") return pairDeny(req, db, dev);
   return fail(404, "not found");
 }
@@ -416,6 +513,7 @@ export default {
     try {
       return await route(req, env);
     } catch (e) {
+      if (String(e).includes('current_vault')) return fail(409, 'Sync changed. Refresh devices and try again.');
       return fail(500, String((e && e.message) || e));
     }
   },

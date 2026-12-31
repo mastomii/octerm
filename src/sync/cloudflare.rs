@@ -48,7 +48,7 @@ pub fn bootstrap(q: &dyn Fn(&str, Vec<Value>) -> Result<Vec<Value>, String>, dev
         q(&s, vec![])?;
     }
     if wipe {
-        for s in ["DELETE FROM items", "DELETE FROM devices", "DELETE FROM recovery", "DELETE FROM master", "DELETE FROM pending_tokens", "DELETE FROM pairing", "UPDATE meta SET v = 0 WHERE k = 'rev'"] {
+        for s in ["DELETE FROM staged", "DELETE FROM recipients", "UPDATE vault SET epoch=1, job='', digest=''", "DELETE FROM items", "DELETE FROM devices", "DELETE FROM recovery", "DELETE FROM master", "DELETE FROM pending_tokens", "DELETE FROM pairing", "UPDATE meta SET v = 0 WHERE k = 'rev'"] {
             q(s, vec![])?;
         }
     }

@@ -13,6 +13,7 @@ pub mod api;
 pub mod cloudflare;
 pub mod crypto;
 pub mod pair;
+pub mod rotation;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +40,10 @@ pub struct SyncState {
     pub token: String,
     /// Sealed vault key (base64).
     pub key: String,
+    #[serde(default)]
+    pub epoch: i64,
+    #[serde(default)]
+    pub recipient_seed: String,
     #[serde(default)]
     pub cursor: i64,
     /// `kind/id` → hash of the item as last synced.
@@ -103,7 +108,9 @@ impl SyncState {
     }
 
     pub fn worker(&self) -> Worker {
-        Worker::new(&self.url, &self.token())
+        let mut w = Worker::new(&self.url, &self.token());
+        w.epoch = self.epoch.max(1);
+        w
     }
 }
 

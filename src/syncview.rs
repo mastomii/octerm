@@ -22,6 +22,8 @@ const TOKEN_URL: &str = "https://dash.cloudflare.com/profile/api-tokens?permissi
 
 pub enum Msg {
     Cycle(Result<sync::CycleOut, ApiError>),
+    Vault(SyncState, bool),
+    VaultError(String),
     Devices(Result<Vec<Device>, ApiError>),
     SetupStep(String),
     SetupDone(Result<(SyncState, [u8; 20]), SetupError>),
@@ -51,6 +53,7 @@ pub enum Dialog {
     Join { mode: JoinMode, server: String, code: String, recovery: String, name: String, main: bool, busy: bool, check: String, error: String, cancel: Option<Sender<()>> },
     AddDevice { code: String, joined: Option<(String, String)>, error: String, done: String, decide: Option<Sender<bool>> },
     TurnOff,
+    Vault { target: Option<String>, recovery: String, busy: bool, error: String },
     /// Make `to` the main device, confirmed with the recovery key.
     MakeMain { to: String, name: String, current: String, recovery: String, busy: bool, error: String },
     /// Put this app's worker on the sync server, keeping its data.
@@ -160,20 +163,22 @@ impl App {
     }
 
     fn sync_start(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(st) = self.sync.state.clone() else { return };
-        let key = match st.vault_key() {
-            Ok(k) => k,
-            Err(e) => {
-                self.sync.error = format!("The sync key on this computer cannot be read ({}). Turn sync off and join again.", e);
-                self.sync.next_at = now + EVERY * 10.0;
-                return;
-            }
-        };
+        let Some(st) = self.sync.state.as_mut() else { return };
+        if let Err(e) = st.ensure_recipient(sync::save_state) {
+            self.sync.error = e;
+            self.sync.next_at = now + EVERY;
+            return;
+        }
+        let mut st = st.clone();
         self.sync.busy = true;
         self.sync.next_at = now + EVERY;
         let local = sync::items(&self.db);
         spawn(ctx, &self.sync.tx, move |send| {
-            let r = sync::cycle(&st.worker(), &key, &local, st.cursor, &st.hashes);
+            let previous = st.epoch;
+            let r = st.refresh_vault().and_then(|_| {
+                if st.epoch != previous { send(Msg::Vault(st.clone(), false)); }
+                sync::cycle(&st.worker(), &st.vault_key()?, &local, st.cursor, &st.hashes)
+            });
             let ok = r.is_ok();
             send(Msg::Cycle(r));
             // Replace the device token now and then. The new one is used only once it is saved.
@@ -227,6 +232,29 @@ impl App {
 
     fn sync_msg(&mut self, ctx: &egui::Context, now: f64, m: Msg) {
         match m {
+            Msg::Vault(next, manual) => {
+                let Some(st) = self.sync.state.as_mut() else { return };
+                if st.device_id != next.device_id || st.epoch > next.epoch { return; }
+                st.epoch = next.epoch;
+                st.key = next.key;
+                if manual {
+                    self.sync.busy = false;
+                    self.sync.dialog = None;
+                    self.sync.next_at = now;
+                    self.sync.devices_loaded = false;
+                    self.sync.error.clear();
+                }
+                if let Err(e) = sync::save_state(st) { self.toast(e, ToastKind::Error); }
+                else if manual { self.toast("Vault key updated.", ToastKind::Success); }
+            }
+            Msg::VaultError(e) => {
+                self.sync.busy = false;
+                self.sync.devices_loaded = false;
+                if let Some(Dialog::Vault { busy, error, .. }) = self.sync.dialog.as_mut() {
+                    *busy = false;
+                    *error = e;
+                } else { self.toast(e, ToastKind::Error); }
+            }
             Msg::Cycle(r) => {
                 self.sync.busy = false;
                 match r {
@@ -474,6 +502,10 @@ impl App {
     pub(crate) fn sync_remove(&mut self, ctx: &egui::Context, id: String) {
         let Some(st) = self.sync.state.clone() else { return };
         let me = st.device_id == id;
+        if !me {
+            self.sync.dialog = Some(Dialog::Vault { target: Some(id), recovery: String::new(), busy: false, error: String::new() });
+            return;
+        }
         spawn(ctx, &self.sync.tx, move |send| {
             let r = st.worker().delete(&format!("/v1/devices/{}", id));
             match r {
@@ -483,6 +515,23 @@ impl App {
                 Err(e) if me && !e.refused() => send(Msg::Removed(Ok(id))),
                 Err(e) => send(Msg::Removed(Err(e.to_string()))),
             }
+        });
+    }
+
+    fn sync_vault(&mut self, ctx: &egui::Context) {
+        let Some(mut st) = self.sync.state.clone() else { return };
+        let Some(Dialog::Vault { target, recovery, busy, error }) = self.sync.dialog.as_mut() else { return };
+        if self.sync.busy { *error = "Wait for sync to finish.".into(); return; }
+        let (target, recovery) = (target.clone(), recovery.clone());
+        *busy = true;
+        self.sync.busy = true;
+        error.clear();
+        spawn(ctx, &self.sync.tx, move |send| {
+            let result = match target {
+                Some(id) => st.rotate_vault(&recovery, &id),
+                None => st.unlock_vault(&recovery),
+            };
+            send(match result { Ok(()) => Msg::Vault(st, true), Err(e) => Msg::VaultError(e) });
         });
     }
 
@@ -569,7 +618,7 @@ impl App {
             });
             if self.sync.server_version.map(|v| v < sync::cloudflare::bundled_version()).unwrap_or(false) {
                 ui.add_space(8.0);
-                callout(ui, &pal, pal.amber, Icon::Upload, "Your sync server needs an update", "This version of Octerm has sync features your server does not run yet, such as the main device. Updating replaces only the worker's code; your synced data and devices stay as they are.");
+                callout(ui, &pal, pal.amber, Icon::Upload, "Your sync server needs an update", "Update the worker to rotate the vault key when removing a device. Your synced data and devices stay as they are.");
                 ui.add_space(8.0);
                 if w::primary(ui, &pal, Some(Icon::Upload), "Update sync server").clicked() {
                     self.sync.dialog = Some(Dialog::UpdateServer { token: String::new(), busy: false, step: String::new(), error: String::new() });
@@ -646,6 +695,16 @@ impl App {
                     self.sync_load_devices(&ctx);
                 }
             });
+            if self.sync.server_version.unwrap_or(0) >= 6 {
+                ui.horizontal_wrapped(|ui| {
+                    if i_am_main && w::secondary(ui, &pal, Some(Icon::Key), "Rotate vault key").clicked() {
+                        self.sync.dialog = Some(Dialog::Vault { target: Some(String::new()), recovery: String::new(), busy: false, error: String::new() });
+                    }
+                    if w::ghost(ui, &pal, None, "Unlock vault key").clicked() {
+                        self.sync.dialog = Some(Dialog::Vault { target: None, recovery: String::new(), busy: false, error: String::new() });
+                    }
+                });
+            }
             if let Some(id) = remove {
                 let name = self.sync.devices.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
                 self.v.confirm = Some(crate::dialogs::Confirm::new(
@@ -897,7 +956,7 @@ impl App {
         let main_stays = self.sync_is_main() && self.sync.devices.len() > 1;
         let mut copied: Option<&'static str> = None;
         let Some(d) = self.sync.dialog.as_mut() else { return };
-        let busy = matches!(d, Dialog::Setup { busy: true, .. } | Dialog::Join { busy: true, .. } | Dialog::MakeMain { busy: true, .. } | Dialog::UpdateServer { busy: true, .. } | Dialog::DeleteServer { busy: true, .. });
+        let busy = matches!(d, Dialog::Vault { busy: true, .. } | Dialog::Setup { busy: true, .. } | Dialog::Join { busy: true, .. } | Dialog::MakeMain { busy: true, .. } | Dialog::UpdateServer { busy: true, .. } | Dialog::DeleteServer { busy: true, .. });
         let (_, backdrop) = w::modal(ctx, &pal, "sync", 500.0, |ui| match d {
             Dialog::Setup { token, name, busy, step, error, existing, confirm_wipe } => {
                 if w::dialog_header(ui, &pal, "Set up sync", "With your own free Cloudflare account") {
@@ -1314,6 +1373,20 @@ impl App {
                     });
                 });
             }
+            Dialog::Vault { target, recovery, busy, error } => {
+                let title = match target.as_deref() { None => "Unlock vault key", Some("") => "Rotate vault key", Some(_) => "Remove device and rotate vault key" };
+                if w::dialog_header(ui, &pal, title, "Confirm with your recovery key") && !*busy { close = true; }
+                if target.is_some() {
+                    w::hint(ui, &pal, "Sync pauses during rotation. Older devices need an update and may need the recovery key. If interrupted, choose Rotate vault key again.");
+                }
+                ui.add_enabled_ui(!*busy, |ui| {
+                    w::form_label(ui, &pal, "Recovery key");
+                    code_field(ui, recovery, "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX", 14.0, 32);
+                    if !error.is_empty() { callout(ui, &pal, pal.red, Icon::Alert, "Could not finish", error); }
+                    if w::primary(ui, &pal, Some(Icon::Key), title).clicked() || (!*busy && ui.input(|i| i.key_pressed(Key::Enter))) { act = Some("vault"); }
+                });
+                if *busy { w::spinner(ui, &pal, 16.0); }
+            }
             Dialog::MakeMain { name, current, recovery, busy, error, .. } => {
                 if w::dialog_header(ui, &pal, "Change the main device", "Confirm with your recovery key") {
                     close = true;
@@ -1369,6 +1442,7 @@ impl App {
             Some("recover") => self.sync.dialog = Some(join_dialog(JoinMode::Recover)),
             Some("join-go") => self.sync_join(ctx),
             Some("make-main") => self.sync_make_main(ctx),
+            Some("vault") => self.sync_vault(ctx),
             Some("update-server") => self.sync_update_server(ctx),
             Some("delete-server") => self.sync_delete_server(ctx),
             Some("save-kit") => {
@@ -1532,6 +1606,7 @@ pub fn demo(app: &mut App, page: &str, dialog: &str) {
         ];
         app.sync.devices_loaded = true;
         app.sync.last = (2, 1);
+        app.sync.server_version = Some(sync::cloudflare::bundled_version());
         if page == "settings-sync-old" {
             app.sync.server_version = Some(1);
         }
