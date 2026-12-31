@@ -277,12 +277,91 @@ fn sync_end_to_end() {
     let list = devices(&a.state.worker()).unwrap();
     assert_eq!(list.len(), 4);
     del(&d, &d.device_id).unwrap();
-    del(&a.state, &c.state.device_id).unwrap();
+    assert!(del(&a.state, &c.state.device_id).unwrap_err().to_string().contains("409"));
     assert!(matches!(c.sync(), Err(ApiError::Unauthorized(_))));
 
     // Starting over wipes the server.
     assert!(bootstrap(&srv.url, true).is_ok());
     assert!(matches!(a.sync(), Err(ApiError::Unauthorized(_))));
+}
+
+#[test]
+#[ignore = "requires Octerm-Mobile checkout and Dart SDK"]
+fn vault_flutter_interop() {
+    use std::io::Write;
+    let srv = server().unwrap();
+    let f = bootstrap(&srv.url,false).ok().unwrap();
+    let words = crypto::recovery_text(&f.recovery);
+    let mut owner = SyncState::new(&srv.url,&f.device_id,"Desktop",&f.token,&f.key);
+    owner.ensure_recipient(|_| Ok(())).unwrap();
+    owner.refresh_vault().unwrap();
+    let lost = recover(&srv.url,&words,"Lost",false).unwrap();
+    let phone = |state:serde_json::Value| {
+        let mut p = Command::new(if cfg!(windows) {"dart.bat"} else {"dart"}).current_dir("../Octerm-Mobile")
+            .arg("test/vault_peer.dart").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(json!({"url":srv.url,"words":words,"state":state,"target":lost.device_id}).to_string().as_bytes()).unwrap();
+        let out=p.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_str::<serde_json::Value>(std::str::from_utf8(&out.stdout).unwrap().lines().last().unwrap()).unwrap()
+    };
+    let saved = phone(json!(null));
+    owner.worker().post("/v1/items",&json!({"items":[{"kind":"access","id":"1","blob":crypto::seal(&f.key,"access/1",b"desktop log")}]})).unwrap();
+    owner.rotate_vault(&words,"").unwrap();
+    let result=phone(saved);
+    owner.refresh_vault().unwrap();
+    assert_eq!(owner.epoch,3);
+    assert!(result["key"] == crypto::b64(&owner.vault_key().unwrap()));
+    let page=owner.worker().get("/v1/items").unwrap();
+    assert_eq!(crypto::open(&owner.vault_key().unwrap(),"access/1",page["items"][0]["blob"].as_str().unwrap()).unwrap(),b"desktop log");
+    assert!(matches!(lost.worker().get("/v1/items"),Err(ApiError::Unauthorized(_))));
+}
+
+#[test]
+fn rotation_preserves_snapshot_and_blocks_legacy_writes() {
+    let Some(srv) = server() else { return };
+    let f = bootstrap(&srv.url, false).ok().unwrap();
+    let words = crypto::recovery_text(&f.recovery);
+    let mut owner = SyncState::new(&srv.url, &f.device_id, "Desktop", &f.token, &f.key);
+    let mut offline = recover(&srv.url, &words, "Offline", false).unwrap();
+    let mut legacy = recover(&srv.url, &words, "Legacy", false).unwrap();
+    let lost = recover(&srv.url, &words, "Lost", false).unwrap();
+    for st in [&mut owner, &mut offline] {
+        st.ensure_recipient(|_| Ok(())).unwrap();
+        st.refresh_vault().unwrap();
+    }
+    let stale = legacy.worker();
+    let rows: Vec<_> = (0..27).map(|id| json!({"kind":"access","id":id.to_string(),"blob":crypto::seal(&f.key,&format!("access/{id}"),b"log")})).collect();
+    stale.post("/v1/items", &json!({"items":rows})).unwrap();
+    let (code,_) = pair::start(&owner.worker()).unwrap();
+    let (auth,_) = crypto::recovery_parts(&f.recovery);
+    let begin = owner.worker().post("/v1/vault/begin", &json!({"auth":auth,"target":lost.device_id})).unwrap();
+    assert!(matches!(lost.worker().get("/v1/items"),Err(ApiError::Unauthorized(_))));
+    assert!(stale.post("/v1/items",&json!({"items":rows})).is_err());
+    assert!(owner.worker().post("/v1/vault/commit",&json!({"job":begin["job"],"keys":[],"digest":"a".repeat(64),"wrapped":"a".repeat(80),"auth":auth})).is_err());
+    owner.rotate_vault(&words, "").unwrap();
+    assert!(pair::join(&srv.url,&code,"expired").is_err());
+    assert!(stale.get("/v1/items").unwrap_err().to_string().contains("409"));
+    assert!(stale.post("/v1/items", &json!({"items":rows})).is_err());
+    assert!(legacy.refresh_vault().is_err());
+    legacy.unlock_vault(&words).unwrap();
+    legacy.ensure_recipient(|_| Ok(())).unwrap();
+    legacy.refresh_vault().unwrap();
+    assert_eq!(legacy.vault_key().unwrap(),owner.vault_key().unwrap());
+    owner.rotate_vault(&words, &legacy.device_id).unwrap();
+    assert!(matches!(legacy.refresh_vault(),Err(ApiError::Unauthorized(_))));
+    offline.refresh_vault().unwrap();
+    let key = offline.vault_key().unwrap();
+    assert_eq!(key, owner.vault_key().unwrap());
+    assert_ne!(key, f.key);
+    let page = offline.worker().get("/v1/items").unwrap();
+    assert_eq!(page["rev"],27);
+    for row in page["items"].as_array().unwrap() {
+        let aad = format!("access/{}",row["id"].as_str().unwrap());
+        let blob = row["blob"].as_str().unwrap();
+        assert!(crypto::open(&f.key,&aad,blob).is_err());
+        assert_eq!(crypto::open(&key,&aad,blob).unwrap(),b"log");
+    }
+    assert_eq!(recover(&srv.url,&words,"Restore",false).unwrap().vault_key().unwrap(),key);
 }
 
 #[test]

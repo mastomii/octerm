@@ -38,8 +38,8 @@ pub struct Updates {
 impl Updates {
     pub fn demo(&mut self, dialog: &str, settings: &mut Settings) {
         self.phase = match dialog {
-            "update-download" => Phase::Downloading { version: "0.3.1".into(), fraction: 0.61 },
-            "update-ready" => Phase::Ready { version: "0.3.1".into(), package: None },
+            "update-download" => Phase::Downloading { version: "0.4.1".into(), fraction: 0.61 },
+            "update-ready" => Phase::Ready { version: "0.4.1".into(), package: None },
             _ => return,
         };
         settings.auto_update = true;

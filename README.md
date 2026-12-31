@@ -272,6 +272,16 @@ When a new version of Octerm needs a newer sync worker, Settings → Sync shows 
 server**. Paste a fresh Cloudflare token (same two permissions); Octerm replaces only the worker's
 code on your account, so the synced data and signed-in devices stay as they are.
 
+With worker v6, removing another device on the main device asks for your recovery key and
+rotates the vault key. **Rotate vault key** also covers devices removed before the upgrade.
+Update your other devices and let them sync once before rotating so they can receive the new
+key automatically. Older clients can sync until rotation. Afterward, update them and use
+**Unlock vault key** with the recovery key if prompted. This keeps local edits and sync history.
+If rotation is interrupted or a legacy client removed a device, sync pauses. Run **Rotate vault
+key** again on the updated main device. Signing out locally is not a vault rotation.
+Previously copied ciphertext remains readable with the previous key. If the recovery key was
+also exposed, replace it first and review the device list.
+
 **Delete sync server** (main device, Settings → Sync) removes the worker and its D1 database from
 your Cloudflare account, for when sync is no longer used or the account should start fresh. Each
 device keeps its own local copy; the others see that the server is gone and turn sync off.
@@ -294,8 +304,8 @@ device keeps its own local copy; the others see that the server is gone and turn
 - Each address gets a limited number of requests per minute (10 recovery attempts, 20 bad
   tokens), checked in the worker's memory before the database is touched.
 - On the device, the vault key and the device token are sealed with DPAPI like every other secret.
-- The worker uses one request per minute per device and at most one database write per device
-  every five minutes when idle, well inside Cloudflare's free tier.
+- Updated devices check the worker version and vault state before pulling changes. A registered
+  device receives a new vault key encrypted for its own ML-KEM-768 key, even if it was offline.
 </details>
 
 <br />

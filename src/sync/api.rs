@@ -52,6 +52,7 @@ pub fn error_text(v: &Value) -> String {
 pub struct Worker {
     pub base: String,
     pub token: String,
+    pub epoch: i64,
     agent: ureq::Agent,
 }
 
@@ -104,7 +105,7 @@ pub fn normalize_url(input: &str) -> String {
 
 impl Worker {
     pub fn new(base: &str, token: &str) -> Worker {
-        Worker { base: normalize_url(base), token: token.to_string(), agent: agent() }
+        Worker { base: normalize_url(base), token: token.to_string(), epoch: 1, agent: agent() }
     }
 
     fn url(&self, path: &str) -> String {
@@ -123,7 +124,7 @@ impl Worker {
     }
 
     pub fn get(&self, path: &str) -> Result<Value, ApiError> {
-        let mut req = self.agent.get(self.url(path));
+        let mut req = self.agent.get(self.url(path)).header("x-octerm-epoch", self.epoch.to_string());
         if !self.token.is_empty() {
             req = req.header("authorization", format!("Bearer {}", self.token));
         }
@@ -131,7 +132,7 @@ impl Worker {
     }
 
     pub fn post(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
-        let mut req = self.agent.post(self.url(path));
+        let mut req = self.agent.post(self.url(path)).header("x-octerm-epoch", self.epoch.to_string());
         if !self.token.is_empty() {
             req = req.header("authorization", format!("Bearer {}", self.token));
         }
